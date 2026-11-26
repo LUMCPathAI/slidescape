@@ -62,6 +62,13 @@ enum annotation_valid_flags_enum {
 	ANNOTATION_VALID_NONZERO_FEATURE_COUNT = 0x10,
 };
 
+typedef enum annotation_measurement_label_mode_enum {
+	ANNOTATION_MEASUREMENT_LABELS_OFF = 0,
+	ANNOTATION_MEASUREMENT_LABELS_SELECTED = 1,
+	ANNOTATION_MEASUREMENT_LABELS_ALL = 2,
+	ANNOTATION_MEASUREMENT_LABEL_MODE_COUNT,
+} annotation_measurement_label_mode_enum;
+
 typedef struct annotation_mip_level_t {
 	v2f* coordinates;
 	i32 coordinate_count;
@@ -284,6 +291,12 @@ void draw_annotations_window(app_state_t* app_state, input_t* input);
 void annotation_modal_dialog(app_state_t* app_state, annotation_set_t* annotation_set);
 void draw_annotation_palette_window();
 void draw_annotation_inspector(app_state_t* app_state, annotation_set_t* annotation_set);
+float area_for_annotation(annotation_t* annotation);
+float length_for_annotation(annotation_t* annotation);
+void annotation_recalculate_area_if_necessary(annotation_t* annotation);
+void annotation_recalculate_length_if_necessary(annotation_t* annotation);
+
+extern i32 annotation_measurement_label_mode; // see annotation_measurement_label_mode_enum
 annotation_t duplicate_annotation(annotation_t* annotation);
 void destroy_annotation(annotation_t* annotation);
 void destroy_annotation_set(annotation_set_t* annotation_set);

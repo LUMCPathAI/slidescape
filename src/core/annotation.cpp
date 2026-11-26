@@ -1184,6 +1184,246 @@ void annotation_recalculate_area_if_necessary(annotation_t* annotation) {
     }
 }
 
+// Length of an open line/polyline, or the perimeter of a closed shape (including the closing segment).
+float length_for_annotation(annotation_t* annotation) {
+	i32 count = annotation->coordinate_count;
+	if (annotation->type == ANNOTATION_POINT || count < 2) {
+		return 0.0f;
+	}
+	double length = 0.0;
+	for (i32 i = 1; i < count; ++i) {
+		double dx = (double)annotation->coordinates[i].x - (double)annotation->coordinates[i-1].x;
+		double dy = (double)annotation->coordinates[i].y - (double)annotation->coordinates[i-1].y;
+		length += sqrt(dx * dx + dy * dy);
+	}
+	if (annotation_is_closed_coordinate_shape(annotation)) {
+		double dx = (double)annotation->coordinates[0].x - (double)annotation->coordinates[count-1].x;
+		double dy = (double)annotation->coordinates[0].y - (double)annotation->coordinates[count-1].y;
+		length += sqrt(dx * dx + dy * dy);
+	}
+	return (float)length;
+}
+
+void annotation_recalculate_length_if_necessary(annotation_t* annotation) {
+	if (!(annotation->valid_flags & ANNOTATION_VALID_LENGTH)) {
+		annotation->length = length_for_annotation(annotation);
+		annotation->valid_flags |= ANNOTATION_VALID_LENGTH;
+	}
+}
+
+// NOTE: world coordinates are in micrometers if the resolution is known, otherwise in pixels.
+static void annotation_format_length(char* buf, size_t buf_size, float length, bool is_mpp_known) {
+	if (!is_mpp_known) {
+		snprintf(buf, buf_size, "%.0f px", length);
+	} else if (length >= 1000.0f) {
+		snprintf(buf, buf_size, "%.3f mm", length * 1e-3f);
+	} else if (length >= 100.0f) {
+		snprintf(buf, buf_size, "%.0f \xce\xbcm", length);
+	} else if (length >= 10.0f) {
+		snprintf(buf, buf_size, "%.1f \xce\xbcm", length);
+	} else {
+		snprintf(buf, buf_size, "%.2f \xce\xbcm", length);
+	}
+}
+
+static void annotation_format_area(char* buf, size_t buf_size, float area, bool is_mpp_known) {
+	if (!is_mpp_known) {
+		snprintf(buf, buf_size, "%.0f px\xc2\xb2", area);
+	} else if (area >= 1e5f) {
+		snprintf(buf, buf_size, "%.3f mm\xc2\xb2", area * 1e-6f);
+	} else if (area >= 100.0f) {
+		snprintf(buf, buf_size, "%.0f \xce\xbcm\xc2\xb2", area);
+	} else {
+		snprintf(buf, buf_size, "%.1f \xce\xbcm\xc2\xb2", area);
+	}
+}
+
+// Find the point halfway along the annotation's path (in screen space), and the direction of the path at that point.
+static bool annotation_get_measurement_label_anchor(scene_t* scene, annotation_t* annotation, v2f* anchor_out, v2f* direction_out) {
+	i32 count = annotation->coordinate_count;
+	if (count < 2) return false;
+	annotation_recalculate_length_if_necessary(annotation);
+	float half_length = annotation->length * 0.5f;
+	float accumulated = 0.0f;
+	for (i32 i = 1; i < count; ++i) {
+		v2f a = annotation->coordinates[i-1];
+		v2f b = annotation->coordinates[i];
+		v2f ab = v2f_subtract(b, a);
+		float segment_length = v2f_length(ab);
+		if (segment_length > 0.0f && (accumulated + segment_length >= half_length || i == count - 1)) {
+			float t = CLAMP((half_length - accumulated) / segment_length, 0.0f, 1.0f);
+			*anchor_out = world_pos_to_screen_pos(scene, v2f_lerp(a, ab, t));
+			*direction_out = v2f_subtract(world_pos_to_screen_pos(scene, b), world_pos_to_screen_pos(scene, a));
+			return true;
+		}
+		accumulated += segment_length;
+	}
+	return false;
+}
+
+// Draws the length of a line annotation as a text label next to the middle of the line.
+// The label is offset perpendicular to the line (preferring above, or to the right for vertical lines),
+// far enough that the label's box does not overlap the line itself.
+static void draw_annotation_measurement_label(scene_t* scene, annotation_t* annotation, ImDrawList* draw_list, float line_thickness) {
+	v2f anchor = {};
+	v2f direction = {};
+	if (!annotation_get_measurement_label_anchor(scene, annotation, &anchor, &direction)) {
+		return;
+	}
+	char text[64];
+	annotation_format_length(text, sizeof(text), annotation->length, scene->is_mpp_known);
+	ImVec2 text_size = ImGui::CalcTextSize(text);
+
+	// Don't clutter the view with labels that are larger than the line they belong to (unless selected).
+	float screen_length = annotation->length / scene->zoom.screen_point_width;
+	if (!annotation->selected && screen_length < text_size.x) {
+		return;
+	}
+
+	v2f normal = V2F(0.0f, -1.0f);
+	float direction_length = v2f_length(direction);
+	if (direction_length > 1e-3f) {
+		normal = V2F(-direction.y / direction_length, direction.x / direction_length);
+		if (normal.y > 0.01f || (fabsf(normal.y) <= 0.01f && normal.x < 0.0f)) {
+			normal = v2f_scale(-1.0f, normal);
+		}
+	}
+	v2f padding = V2F(4.0f, 2.0f);
+	v2f half_box = V2F(text_size.x * 0.5f + padding.x, text_size.y * 0.5f + padding.y);
+	// Distance from the box center to its edge, measured along the normal direction.
+	float box_extent_along_normal = fabsf(normal.x) * half_box.x + fabsf(normal.y) * half_box.y;
+	float gap = line_thickness * 0.5f + 4.0f;
+	v2f center = v2f_add(anchor, v2f_scale(box_extent_along_normal + gap, normal));
+	ImVec2 box_min = ImVec2(floorf(center.x - half_box.x), floorf(center.y - half_box.y));
+	ImVec2 box_max = ImVec2(box_min.x + half_box.x * 2.0f, box_min.y + half_box.y * 2.0f);
+	draw_list->AddRectFilled(box_min, box_max, IM_COL32(0, 0, 0, 170), 3.0f);
+	draw_list->AddText(ImVec2(box_min.x + padding.x, box_min.y + padding.y), IM_COL32(255, 255, 255, 255), text);
+}
+
+static void draw_annotation_measurement_labels(scene_t* scene, annotation_set_t* annotation_set, ImDrawList* draw_list) {
+	if (annotation_measurement_label_mode == ANNOTATION_MEASUREMENT_LABELS_OFF) {
+		return;
+	}
+	bool selected_only = (annotation_measurement_label_mode == ANNOTATION_MEASUREMENT_LABELS_SELECTED);
+	i32 count = selected_only ? annotation_set->selection_count : annotation_set->active_annotation_count;
+	for (i32 i = 0; i < count; ++i) {
+		annotation_t* annotation = selected_only ? annotation_set->selected_annotations[i] : get_active_annotation(annotation_set, i);
+		if (annotation->type != ANNOTATION_LINE || annotation->coordinate_count < 2) {
+			continue;
+		}
+		annotation_group_t* group = annotation_set->stored_groups + annotation->group_id;
+		if (group->hidden) {
+			continue;
+		}
+		annotation_recalculate_bounds_if_necessary(annotation);
+		if (!are_bounds2f_overlapping(scene->camera_bounds, annotation->bounds)) {
+			continue;
+		}
+		float thickness = annotation->selected ? annotation_selected_line_thickness : annotation_normal_line_thickness;
+		draw_annotation_measurement_label(scene, annotation, draw_list, thickness);
+	}
+}
+
+static const char* annotation_type_display_name(annotation_t* annotation) {
+	switch (annotation->type) {
+		case ANNOTATION_RECTANGLE: return "Rectangle";
+		case ANNOTATION_POLYGON: return annotation->is_open ? "Polygon (open)" : "Polygon";
+		case ANNOTATION_POINT: return "Point";
+		case ANNOTATION_LINE: return annotation->coordinate_count > 2 ? "Polyline" : "Line";
+		case ANNOTATION_SPLINE: return "Spline";
+		case ANNOTATION_ELLIPSE: return "Ellipse";
+		case ANNOTATION_TEXT: return "Text";
+		default: return "Unknown";
+	}
+}
+
+static void inspector_table_row(const char* label, const char* value) {
+	ImGui::TableNextRow();
+	ImGui::TableSetColumnIndex(0);
+	ImGui::TextDisabled("%s", label);
+	ImGui::TableSetColumnIndex(1);
+	ImGui::TextUnformatted(value);
+}
+
+static void draw_annotation_measurement_label_mode_combo(const char* label) {
+	static const char* items[] = {"Off", "Selected lines", "All lines"};
+	annotation_measurement_label_mode = CLAMP(annotation_measurement_label_mode, 0, (i32)COUNT(items) - 1);
+	ImGui::Combo(label, &annotation_measurement_label_mode, items, COUNT(items));
+}
+
+// Shows the properties and measurements of the selected annotation(s).
+static void draw_annotation_inspector_measurements(scene_t* scene, annotation_set_t* annotation_set) {
+	bool is_mpp_known = scene->is_mpp_known;
+	char buf[128];
+	char buf2[64];
+	if (annotation_set->selection_count == 0) {
+		ImGui::TextDisabled("Select an annotation to inspect it.");
+		return;
+	}
+	ImGuiTableFlags table_flags = ImGuiTableFlags_SizingStretchProp;
+	if (!ImGui::BeginTable("##annotation_inspector_table", 2, table_flags)) {
+		return;
+	}
+	if (annotation_set->selection_count == 1) {
+		annotation_t* annotation = annotation_set->selected_annotations[0];
+		inspector_table_row("Type", annotation_type_display_name(annotation));
+		if (annotation->type == ANNOTATION_POINT) {
+			if (annotation->coordinate_count >= 1) {
+				v2f p = annotation->coordinates[0];
+				snprintf(buf, sizeof(buf), "%.1f, %.1f %s", p.x, p.y, is_mpp_known ? "\xce\xbcm" : "px");
+				inspector_table_row("Position", buf);
+			}
+		} else if (annotation->coordinate_count >= 2) {
+			snprintf(buf, sizeof(buf), "%d", annotation->coordinate_count);
+			inspector_table_row("Vertices", buf);
+			annotation_recalculate_length_if_necessary(annotation);
+			if (annotation_is_closed_coordinate_shape(annotation)) {
+				annotation_recalculate_area_if_necessary(annotation);
+				annotation_format_area(buf, sizeof(buf), annotation->area, is_mpp_known);
+				inspector_table_row("Area", buf);
+				annotation_format_length(buf, sizeof(buf), annotation->length, is_mpp_known);
+				inspector_table_row("Perimeter", buf);
+			} else {
+				annotation_format_length(buf, sizeof(buf), annotation->length, is_mpp_known);
+				inspector_table_row("Length", buf);
+			}
+			annotation_recalculate_bounds_if_necessary(annotation);
+			annotation_format_length(buf2, sizeof(buf2), annotation->bounds.max.x - annotation->bounds.min.x, is_mpp_known);
+			i32 len = snprintf(buf, sizeof(buf), "%s \xc3\x97 ", buf2);
+			annotation_format_length(buf + len, sizeof(buf) - len, annotation->bounds.max.y - annotation->bounds.min.y, is_mpp_known);
+			inspector_table_row("Bounding box", buf);
+		}
+	} else {
+		snprintf(buf, sizeof(buf), "%d annotations", annotation_set->selection_count);
+		inspector_table_row("Selected", buf);
+		float total_area = 0.0f;
+		float total_line_length = 0.0f;
+		i32 closed_shape_count = 0;
+		i32 line_count = 0;
+		for (i32 i = 0; i < annotation_set->selection_count; ++i) {
+			annotation_t* annotation = annotation_set->selected_annotations[i];
+			if (annotation_is_closed_coordinate_shape(annotation)) {
+				annotation_recalculate_area_if_necessary(annotation);
+				total_area += annotation->area;
+				++closed_shape_count;
+			} else if (annotation->type != ANNOTATION_POINT && annotation->coordinate_count >= 2) {
+				annotation_recalculate_length_if_necessary(annotation);
+				total_line_length += annotation->length;
+				++line_count;
+			}
+		}
+		if (closed_shape_count > 0) {
+			annotation_format_area(buf, sizeof(buf), total_area, is_mpp_known);
+			inspector_table_row("Total area", buf);
+		}
+		if (line_count > 0) {
+			annotation_format_length(buf, sizeof(buf), total_line_length, is_mpp_known);
+			inspector_table_row("Total length", buf);
+		}
+	}
+	ImGui::EndTable();
+}
+
 // Create a 2D bounding box that encompasses all of the annotation's coordinates
 bounds2f bounds_for_annotation(annotation_t* annotation) {
 	bounds2f result = { +FLT_MAX, +FLT_MAX, -FLT_MAX, -FLT_MAX };
@@ -1780,6 +2020,7 @@ enum annotation_draw_condition_enum {
 };
 
 annotation_draw_condition_enum annotation_draw_fill_area_condition = ANNOTATION_DRAW_IF_AT_LEAST_ONE_FEATURE_SET;
+i32 annotation_measurement_label_mode = ANNOTATION_MEASUREMENT_LABELS_SELECTED;
 
 bool annotation_need_draw_fill_area(annotation_t* annotation) {
 	if (annotation_highlight_inside_of_polygons && annotation->type != ANNOTATION_LINE && annotation->coordinate_count >= 3 && !annotation->is_open) {
@@ -2460,6 +2701,8 @@ void draw_annotations(app_state_t* app_state, scene_t* scene, annotation_set_t* 
 			}*/
 		}
 	}
+	// Measurement labels are drawn after all annotations, so that they appear on top.
+	draw_annotation_measurement_labels(scene, annotation_set, draw_list);
 	draw_list->Flags = backup_flags;
 
 	if (!did_popup) {
@@ -3032,6 +3275,7 @@ void draw_annotations_window(app_state_t* app_state, input_t* input) {
 
 			ImGui::SliderFloat("Line thickness (normal)", &annotation_normal_line_thickness, 0.0f, 10.0f, "%.1f px");
 			ImGui::SliderFloat("Line thickness (selected)", &annotation_selected_line_thickness, 0.0f, 10.0f, "%.1f px");
+			draw_annotation_measurement_label_mode_combo("Show line lengths on slide");
 
 			ImGui::NewLine();
 
@@ -3086,22 +3330,12 @@ void draw_annotations_window(app_state_t* app_state, input_t* input) {
 		ImGui::SetNextWindowPos(ImVec2(1288,42), ImGuiCond_FirstUseEver, ImVec2());
 		ImGui::SetNextWindowSize(ImVec2(285,572), ImGuiCond_FirstUseEver);
 
-		ImGui::Begin("Assign", &show_annotation_group_assignment_window);
+		ImGui::Begin("Inspector", &show_annotation_group_assignment_window);
 
         ImGui::TextUnformatted(annotation_name_preview_string);
-        if (annotation_set->selection_count >= 1) {
-            float total_area = 0.0f;
-            for (i32 i = 0; i < annotation_set->selection_count; ++i) {
-                annotation_t* selected = annotation_set->selected_annotations[i];
-                annotation_recalculate_area_if_necessary(selected);
-                total_area += selected->area;
-            }
-            ImGui::Text("Area: %.3f mm2\n", total_area * 1e-6f);
-        } else {
-            ImGui::BeginDisabled();
-            ImGui::TextUnformatted("Area: n/a\n");
-            ImGui::EndDisabled();
-        }
+        draw_annotation_inspector_measurements(scene, annotation_set);
+        draw_annotation_measurement_label_mode_combo("Lengths on slide");
+        ImGui::Separator();
 
 		ImGuiTabBarFlags tab_bar_flags = ImGuiTabBarFlags_None;
 		if (ImGui::BeginTabBar("Feature assignment tab bar", tab_bar_flags))
@@ -3340,7 +3574,7 @@ void annotation_modal_dialog(app_state_t* app_state, annotation_set_t* annotatio
 	gui_make_next_window_appear_in_center_of_screen();
 	if (ImGui::BeginPopupModal("Delete annotation?", NULL, ImGuiWindowFlags_AlwaysAutoResize))
 	{
-		ImGui::Text("The annotation will be deleted.\nThis operation cannot be undone.\n\n");
+		ImGui::Text("The annotation will be deleted.\n\n");
 		ImGui::Separator();
 
 		//static int unused_i = 0;

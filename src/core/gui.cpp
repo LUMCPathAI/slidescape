@@ -1263,7 +1263,7 @@ static void gui_draw_main_menu_bar(app_state_t* app_state) {
 			gui_draw_insert_annotation_submenu(app_state);
 			ImGui::Separator();
 			if (ImGui::MenuItem("Annotations...", NULL, &show_annotations_window)) {}
-			if (ImGui::MenuItem("Assign group/feature...", "G", &show_annotation_group_assignment_window)) {}
+			if (ImGui::MenuItem("Inspector...", "G", &show_annotation_group_assignment_window)) {}
 			ImGui::Separator();
 			if (ImGui::MenuItem("Autosave", NULL, &app_state->enable_autosave)) {}
 			if (ImGui::MenuItem("Remember groups/features", NULL, &app_state->remember_annotation_groups_as_template)) {}

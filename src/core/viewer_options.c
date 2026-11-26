@@ -39,6 +39,7 @@ static void viewer_register_options(ini_t* ini, app_state_t* app_state) {
 	ini_begin_section(ini, "Annotations");
 	ini_register_bool(ini, "enable_autosave", &app_state->enable_autosave);
 	ini_register_bool(ini, "remember_groups_as_template", &app_state->remember_annotation_groups_as_template);
+	ini_register_i32(ini, "measurement_labels", &annotation_measurement_label_mode);
 
 	ini_begin_section(ini, "Backends");
 	ini_register_bool(ini, "use_builtin_tiff_backend", &app_state->use_builtin_tiff_backend);
