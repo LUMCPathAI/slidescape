@@ -60,6 +60,7 @@ enum annotation_valid_flags_enum {
 	ANNOTATION_VALID_AREA = 4,
 	ANNOTATION_VALID_LENGTH = 8,
 	ANNOTATION_VALID_NONZERO_FEATURE_COUNT = 0x10,
+	ANNOTATION_VALID_LABEL_ANCHOR = 0x20,
 };
 
 typedef enum annotation_measurement_label_mode_enum {
@@ -90,6 +91,11 @@ typedef struct annotation_t {
 	bool is_complex_polygon; // meaning tesselation failed, most likely due to the polygon intersection itself
 	float area;
 	float length;
+	// Cached position of the measurement label: the point halfway along the path, and the segment it lies on (world coordinates)
+	v2f label_anchor;
+	v2f label_segment_start;
+	v2f label_segment_end;
+	bool8 has_label_anchor;
 	u32 nonzero_feature_count;
 	u32 valid_flags; // keeps track of whether derived calculations are valid
 	u32 fallback_valid_flags; // if invalidated, keep track of whether an old/outdated derived calculation exists

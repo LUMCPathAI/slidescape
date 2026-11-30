@@ -105,7 +105,6 @@ extern bool show_macro_image_window;
 extern bool show_slide_tray_window;
 extern bool show_annotations_window;
 extern bool show_annotation_group_assignment_window;
-extern bool show_annotation_group_filter_window;
 extern bool show_general_options_window;
 extern bool show_about_window;
 extern bool show_export_region_dialog;

@@ -1238,27 +1238,47 @@ static void annotation_format_area(char* buf, size_t buf_size, float area, bool 
 	}
 }
 
-// Find the point halfway along the annotation's path (in screen space), and the direction of the path at that point.
-static bool annotation_get_measurement_label_anchor(scene_t* scene, annotation_t* annotation, v2f* anchor_out, v2f* direction_out) {
-	i32 count = annotation->coordinate_count;
-	if (count < 2) return false;
-	annotation_recalculate_length_if_necessary(annotation);
-	float half_length = annotation->length * 0.5f;
-	float accumulated = 0.0f;
-	for (i32 i = 1; i < count; ++i) {
-		v2f a = annotation->coordinates[i-1];
-		v2f b = annotation->coordinates[i];
-		v2f ab = v2f_subtract(b, a);
-		float segment_length = v2f_length(ab);
-		if (segment_length > 0.0f && (accumulated + segment_length >= half_length || i == count - 1)) {
-			float t = CLAMP((half_length - accumulated) / segment_length, 0.0f, 1.0f);
-			*anchor_out = world_pos_to_screen_pos(scene, v2f_lerp(a, ab, t));
-			*direction_out = v2f_subtract(world_pos_to_screen_pos(scene, b), world_pos_to_screen_pos(scene, a));
-			return true;
-		}
-		accumulated += segment_length;
+// Find the point halfway along the annotation's path, and the segment that point lies on (in world coordinates).
+// The result is cached until the coordinates change.
+static void annotation_recalculate_label_anchor_if_necessary(annotation_t* annotation) {
+	if (annotation->valid_flags & ANNOTATION_VALID_LABEL_ANCHOR) {
+		return;
 	}
-	return false;
+	annotation->has_label_anchor = false;
+	i32 count = annotation->coordinate_count;
+	if (count >= 2) {
+		annotation_recalculate_length_if_necessary(annotation);
+		float half_length = annotation->length * 0.5f;
+		float accumulated = 0.0f;
+		for (i32 i = 1; i < count; ++i) {
+			v2f a = annotation->coordinates[i-1];
+			v2f b = annotation->coordinates[i];
+			v2f ab = v2f_subtract(b, a);
+			float segment_length = v2f_length(ab);
+			if (segment_length > 0.0f && (accumulated + segment_length >= half_length || i == count - 1)) {
+				float t = CLAMP((half_length - accumulated) / segment_length, 0.0f, 1.0f);
+				annotation->label_anchor = v2f_lerp(a, ab, t);
+				annotation->label_segment_start = a;
+				annotation->label_segment_end = b;
+				annotation->has_label_anchor = true;
+				break;
+			}
+			accumulated += segment_length;
+		}
+	}
+	annotation->valid_flags |= ANNOTATION_VALID_LABEL_ANCHOR;
+}
+
+// Get the label anchor and the direction of the path at that point, in screen space.
+static bool annotation_get_measurement_label_anchor(scene_t* scene, annotation_t* annotation, v2f* anchor_out, v2f* direction_out) {
+	annotation_recalculate_label_anchor_if_necessary(annotation);
+	if (!annotation->has_label_anchor) {
+		return false;
+	}
+	*anchor_out = world_pos_to_screen_pos(scene, annotation->label_anchor);
+	*direction_out = v2f_subtract(world_pos_to_screen_pos(scene, annotation->label_segment_end),
+	                              world_pos_to_screen_pos(scene, annotation->label_segment_start));
+	return true;
 }
 
 // Draws the length of a line annotation as a text label next to the middle of the line.
@@ -1349,6 +1369,128 @@ static void draw_annotation_measurement_label_mode_combo(const char* label) {
 	static const char* items[] = {"Off", "Selected lines", "All lines"};
 	annotation_measurement_label_mode = CLAMP(annotation_measurement_label_mode, 0, (i32)COUNT(items) - 1);
 	ImGui::Combo(label, &annotation_measurement_label_mode, items, COUNT(items));
+}
+
+// Small icon buttons, drawn with primitives so that they don't depend on an icon font being available.
+// TODO: add icon font for all platforms
+static bool gui_icon_button_begin(const char* id, ImVec2* pos_out, float* size_out, bool* hovered_out) {
+	float size = ImGui::GetFrameHeight();
+	ImVec2 pos = ImGui::GetCursorScreenPos();
+	bool pressed = ImGui::InvisibleButton(id, ImVec2(size, size));
+	bool hovered = ImGui::IsItemHovered();
+	if (hovered) {
+		ImGuiCol bg = ImGui::IsItemActive() ? ImGuiCol_ButtonActive : ImGuiCol_ButtonHovered;
+		ImGui::GetWindowDrawList()->AddRectFilled(pos, ImVec2(pos.x + size, pos.y + size), ImGui::GetColorU32(bg), ImGui::GetStyle().FrameRounding);
+	}
+	*pos_out = pos;
+	*size_out = size;
+	*hovered_out = hovered;
+	return pressed;
+}
+
+static bool gui_eye_toggle_button(const char* id, bool* hidden) {
+	ImVec2 pos; float size; bool hovered;
+	bool pressed = gui_icon_button_begin(id, &pos, &size, &hovered);
+	if (pressed) {
+		*hidden = !*hidden;
+	}
+	ImDrawList* draw_list = ImGui::GetWindowDrawList();
+	ImU32 color = ImGui::GetColorU32(*hidden ? ImGuiCol_TextDisabled : ImGuiCol_Text);
+	ImVec2 c = ImVec2(pos.x + size * 0.5f, pos.y + size * 0.5f);
+	float rx = size * 0.34f;
+	float ry = size * 0.20f;
+	const i32 n = 12;
+	ImVec2 outline[2 * n];
+	for (i32 i = 0; i < n; ++i) {
+		float t = (float)i / (float)(n - 1);
+		float x = c.x - rx + 2.0f * rx * t;
+		float s = sinf(IM_PI * t);
+		outline[i] = ImVec2(x, c.y - ry * s);              // upper lid, left to right
+		outline[2 * n - 1 - i] = ImVec2(x, c.y + ry * s);  // lower lid, right to left
+	}
+	draw_list->AddPolyline(outline, 2 * n, color, ImDrawFlags_Closed, 1.5f);
+	draw_list->AddCircleFilled(c, ry * 0.7f, color);
+	if (*hidden) {
+		draw_list->AddLine(ImVec2(c.x - rx * 0.9f, c.y + rx * 0.9f), ImVec2(c.x + rx * 0.9f, c.y - rx * 0.9f), color, 1.5f);
+	}
+	if (hovered) {
+		ImGui::SetTooltip(*hidden ? "Show group" : "Hide group");
+	}
+	return pressed;
+}
+
+static bool gui_pen_button(const char* id, const char* tooltip) {
+	ImVec2 pos; float size; bool hovered;
+	bool pressed = gui_icon_button_begin(id, &pos, &size, &hovered);
+	ImDrawList* draw_list = ImGui::GetWindowDrawList();
+	ImU32 color = ImGui::GetColorU32(ImGuiCol_Text);
+	// The pen is drawn diagonally, with the tip at the bottom-left.
+	ImVec2 tip = ImVec2(pos.x + size * 0.25f, pos.y + size * 0.75f);
+	ImVec2 end = ImVec2(pos.x + size * 0.75f, pos.y + size * 0.25f);
+	float dx = (end.x - tip.x) * 0.25f, dy = (end.y - tip.y) * 0.25f;
+	ImVec2 body_start = ImVec2(tip.x + dx, tip.y + dy);
+	float w = size * 0.085f;
+	ImVec2 n = ImVec2(w * 0.7071f, w * 0.7071f); // normal to the diagonal
+	draw_list->AddQuadFilled(ImVec2(body_start.x + n.x, body_start.y + n.y), ImVec2(end.x + n.x, end.y + n.y),
+	                         ImVec2(end.x - n.x, end.y - n.y), ImVec2(body_start.x - n.x, body_start.y - n.y), color);
+	draw_list->AddTriangleFilled(tip, ImVec2(body_start.x + n.x, body_start.y + n.y), ImVec2(body_start.x - n.x, body_start.y - n.y), color);
+	if (hovered && tooltip) {
+		ImGui::SetTooltip("%s", tooltip);
+	}
+	return pressed;
+}
+
+static annotation_t* inspector_renaming_annotation;
+static char inspector_rename_buffer[256];
+static bool inspector_rename_need_focus;
+
+static void rename_annotation(annotation_set_t* annotation_set, annotation_t* annotation, const char* new_name) {
+	if (strcmp(annotation->name, new_name) == 0) {
+		return;
+	}
+	annotation_history_begin_action(annotation_set);
+	annotation_history_track_annotation_metadata(annotation_set, annotation);
+	strncpy(annotation->name, new_name, sizeof(annotation->name) - 1);
+	annotation->name[sizeof(annotation->name) - 1] = '\0';
+	notify_annotation_set_modified(annotation_set);
+	annotation_history_end_action(annotation_set);
+}
+
+// Shows the name of the selected annotation, with a pen button to edit it (single selection only).
+static void draw_annotation_inspector_name(annotation_set_t* annotation_set, const char* preview_string) {
+	annotation_t* single_selected = (annotation_set->selection_count == 1) ? annotation_set->selected_annotations[0] : NULL;
+	if (inspector_renaming_annotation && inspector_renaming_annotation != single_selected) {
+		inspector_renaming_annotation = NULL; // selection changed: cancel editing
+	}
+	if (single_selected && inspector_renaming_annotation == single_selected) {
+		if (inspector_rename_need_focus) {
+			ImGui::SetKeyboardFocusHere();
+			inspector_rename_need_focus = false;
+		}
+		ImGui::SetNextItemWidth(-FLT_MIN);
+		ImGuiInputTextFlags flags = ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_AutoSelectAll;
+		bool enter_pressed = ImGui::InputText("##annotation_name", inspector_rename_buffer, sizeof(inspector_rename_buffer), flags);
+		bool cancelled = ImGui::IsKeyPressed(ImGuiKey_Escape);
+		if (cancelled) {
+			inspector_renaming_annotation = NULL;
+		} else if (enter_pressed || ImGui::IsItemDeactivated()) {
+			rename_annotation(annotation_set, single_selected, inspector_rename_buffer);
+			inspector_renaming_annotation = NULL;
+		}
+	} else {
+		ImGui::AlignTextToFramePadding();
+		ImGui::TextUnformatted(preview_string);
+		if (single_selected) {
+			bool double_clicked = ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
+			ImGui::SameLine();
+			if (gui_pen_button("##rename_annotation", "Rename") || double_clicked) {
+				inspector_renaming_annotation = single_selected;
+				strncpy(inspector_rename_buffer, single_selected->name, sizeof(inspector_rename_buffer) - 1);
+				inspector_rename_buffer[sizeof(inspector_rename_buffer) - 1] = '\0';
+				inspector_rename_need_focus = true;
+			}
+		}
+	}
 }
 
 // Shows the properties and measurements of the selected annotation(s).
@@ -1624,7 +1766,7 @@ void notify_annotation_set_modified(annotation_set_t* annotation_set) {
 }
 
 void annotation_invalidate_derived_calculations_from_coordinates(annotation_t* annotation) {
-	u32 derived_calculation_flags_mask = (ANNOTATION_VALID_BOUNDS | ANNOTATION_VALID_TESSELATION | ANNOTATION_VALID_AREA | ANNOTATION_VALID_LENGTH);
+	u32 derived_calculation_flags_mask = (ANNOTATION_VALID_BOUNDS | ANNOTATION_VALID_TESSELATION | ANNOTATION_VALID_AREA | ANNOTATION_VALID_LENGTH | ANNOTATION_VALID_LABEL_ANCHOR);
 	annotation->fallback_valid_flags |= (annotation->valid_flags & derived_calculation_flags_mask);
 	annotation->valid_flags &= ~(derived_calculation_flags_mask);
 	annotation_free_mip_levels(annotation);
@@ -2964,13 +3106,9 @@ void draw_annotations_window(app_state_t* app_state, input_t* input) {
 				ImGui::EndDisabled();
 			}
 
-			if (ImGui::Button("Assign group or feature...")) {
+			if (ImGui::Button("Inspector...")) {
 				show_annotation_group_assignment_window = true;
 			}
-            ImGui::SameLine();
-            if (ImGui::Button("Show/hide groups...")) {
-                show_annotation_group_filter_window = true;
-            }
 
 			ImGui::NewLine();
 
@@ -3099,10 +3237,6 @@ void draw_annotations_window(app_state_t* app_state, input_t* input) {
 				annotation_history_end_action(annotation_set);
 			}
 
-            ImGui::SameLine();
-            if (ImGui::Button("Show/hide groups...")) {
-                show_annotation_group_filter_window = true;
-            }
 
 			ImGui::NewLine();
 
@@ -3332,9 +3466,8 @@ void draw_annotations_window(app_state_t* app_state, input_t* input) {
 
 		ImGui::Begin("Inspector", &show_annotation_group_assignment_window);
 
-        ImGui::TextUnformatted(annotation_name_preview_string);
+        draw_annotation_inspector_name(annotation_set, annotation_name_preview_string);
         draw_annotation_inspector_measurements(scene, annotation_set);
-        draw_annotation_measurement_label_mode_combo("Lengths on slide");
         ImGui::Separator();
 
 		ImGuiTabBarFlags tab_bar_flags = ImGuiTabBarFlags_None;
@@ -3342,24 +3475,15 @@ void draw_annotations_window(app_state_t* app_state, input_t* input) {
 		{
 			if (ImGui::BeginTabItem("Groups"))
 			{
-				if (nothing_selected) {
-					ImGui::BeginDisabled();
-				}
-
 				for (i32 group_index = 0; group_index < annotation_set->active_group_count; ++group_index) {
 					annotation_group_t* group = annotation_set->stored_groups + group_index;
 
 					u32 rgba_u32 = *(u32*) &group->color;
 					ImVec4 color = ImColor(rgba_u32);
 
-					static int e = 0;
 					ImGui::PushID(group_index);
 					color.w = 1.0f;
 					ImGui::PushStyleColor(ImGuiCol_CheckMark, color);
-//		            color.w = 0.6f;
-//		            ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, color);
-//		            color.w = 0.7f;
-//		            ImGui::PushStyleColor(ImGuiCol_FrameBgActive, color);
 					bool pressed_hotkey = false;
 					if (!nothing_selected) {
 						if (group_index >= 0 && group_index < 10) {
@@ -3367,16 +3491,20 @@ void draw_annotations_window(app_state_t* app_state, input_t* input) {
 						}
 					}
 
-					if (ImGui::Selectable("", (annotation_group_index == group_index), 0, ImVec2(0,ImGui::GetFrameHeight()))
+					// Group assignment only makes sense with a selection; hiding/showing groups is always possible.
+					ImGui::BeginDisabled(nothing_selected);
+					if (ImGui::Selectable("", (annotation_group_index == group_index), ImGuiSelectableFlags_AllowOverlap, ImVec2(0,ImGui::GetFrameHeight()))
 					    || pressed_hotkey) {
 						set_group_for_selected_annotations(annotation_set, group_index);
 					}
+					ImGui::EndDisabled();
                     if (ImGui::BeginPopupContextItem()) {
                         ImGui::MenuItem("Hide group", NULL, &group->hidden);
                         ImGui::EndPopup();
                     }
 
 					ImGui::SameLine(0);
+					ImGui::BeginDisabled(nothing_selected);
                     if (group->hidden) {
                         ImGuiStyle& style = ImGui::GetStyle();
                         ImGui::PushStyleVar(ImGuiStyleVar_Alpha, style.Alpha * style.DisabledAlpha);
@@ -3385,14 +3513,20 @@ void draw_annotations_window(app_state_t* app_state, input_t* input) {
                     if (group->hidden) {
                         ImGui::PopStyleVar(1);
                     }
+					ImGui::EndDisabled();
+
+					ImGui::SameLine(ImGui::GetWindowWidth() - 40.0f - ImGui::GetFrameHeight() - ImGui::GetStyle().ItemSpacing.x);
+					gui_eye_toggle_button("##toggle_group_visibility", &group->hidden);
+
 					if (group_index <= 9) {
 						ImGui::SameLine(ImGui::GetWindowWidth()-40.0f);
+						ImGui::BeginDisabled(nothing_selected);
 						if (group_index <= 8) {
 							ImGui::Text("[%d]", group_index+1);
 						} else if (group_index == 9) {
 							ImGui::TextUnformatted("[0]");
 						}
-
+						ImGui::EndDisabled();
 					}
 					ImGui::PopStyleColor(1);
 					ImGui::PopID();
@@ -3400,10 +3534,13 @@ void draw_annotations_window(app_state_t* app_state, input_t* input) {
 				}
 
 				ImGui::Separator();
+				ImGui::BeginDisabled(nothing_selected);
 				ImGui::Checkbox("Auto-assign last group", &auto_assign_last_group);
+				ImGui::EndDisabled();
 
-				if (nothing_selected) {
-					ImGui::EndDisabled();
+				bool hide_all = !scene->enable_annotations;
+				if (ImGui::Checkbox("Hide all annotations (H)", &hide_all)) {
+					scene->enable_annotations = !hide_all;
 				}
 				ImGui::EndTabItem();
 			}
@@ -3459,7 +3596,9 @@ void draw_annotations_window(app_state_t* app_state, input_t* input) {
 							bool checked = (first_value != 0.0f);
 
 							bool pressed_hotkey = false;
-							if (selectable_index >= 0 && selectable_index < 9) {
+							if (gui_want_capture_keyboard) {
+								// don't toggle features while typing in a text field
+							} else if (selectable_index >= 0 && selectable_index < 9) {
 								pressed_hotkey = was_key_pressed(input, KEY_1 + selectable_index);
 							} else if (selectable_index == 9) {
 								pressed_hotkey = was_key_pressed(input, KEY_0);
@@ -3516,54 +3655,10 @@ void draw_annotations_window(app_state_t* app_state, input_t* input) {
 			ImGui::EndTabBar();
 		}
 
-        bool need_disable_show_hide_button = (annotation_set->active_annotation_count == 0);
-        if (need_disable_show_hide_button) {
-            ImGui::BeginDisabled();
-        }
-        if (ImGui::Button("Show/hide groups...")) {
-            show_annotation_group_filter_window = true;
-        }
-        if (need_disable_show_hide_button) {
-            ImGui::EndDisabled();
-        }
 
 
 		ImGui::End();
 	}
-
-    if (show_annotation_group_filter_window) {
-
-        ImGui::SetNextWindowPos(ImVec2(288,42), ImGuiCond_FirstUseEver, ImVec2());
-        ImGui::SetNextWindowSize(ImVec2(285,572), ImGuiCond_FirstUseEver);
-
-        ImGui::Begin("Show/hide groups", &show_annotation_group_filter_window);
-
-        bool disable_filter_checkboxes = !scene->enable_annotations;
-        if (disable_filter_checkboxes) {
-            ImGui::BeginDisabled();
-        }
-
-        for (i32 group_index = 0; group_index < annotation_set->active_group_count; ++group_index) {
-            annotation_group_t* group = annotation_set->stored_groups + group_index;
-
-            bool shown = !group->hidden;
-            if (ImGui::Checkbox(group->name, &shown)) {
-                group->hidden = !shown;
-            }
-        }
-
-        if (disable_filter_checkboxes) {
-            ImGui::EndDisabled();
-        }
-
-        ImGui::Separator();
-        bool hidden = !scene->enable_annotations;
-        if (ImGui::Checkbox("Hide all annotations (H)", &hidden)) {
-            scene->enable_annotations = !hidden;
-        }
-
-        ImGui::End();
-    }
 }
 
 void annotation_modal_dialog(app_state_t* app_state, annotation_set_t* annotation_set) {

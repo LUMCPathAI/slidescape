@@ -144,6 +144,7 @@
 #include <stdlib.h>
 #include <math.h>
 #include <inttypes.h>
+#include <ctype.h>
 
 #if COMPILER_MSVC
 #include <io.h>
