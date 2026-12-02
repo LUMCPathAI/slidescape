@@ -93,6 +93,9 @@ static void annotation_set_attribute(annotation_set_t* annotation_set, annotatio
 			annotation->type = ANNOTATION_SPLINE;
 		} else if (strcmp(value, "Dot") == 0) {
 			annotation->type = ANNOTATION_POINT;
+		} else if (strcmp(value, "Measurement") == 0 || strcmp(value, "PolyLine") == 0) {
+			// 'Measurement' is ASAP's two-point line (ruler); 'PolyLine' is used by Slidescape for open polylines.
+			annotation->type = ANNOTATION_LINE;
 		} else {
 			console_print("Warning: annotation '%s' with unrecognized type '%s', defaulting to 'Polygon'.\n", annotation->name, value);
 			annotation->type = ANNOTATION_POLYGON;
@@ -445,14 +448,16 @@ void asap_xml_print_color(char* buf, size_t bufsize, rgba_t rgba) {
 	snprintf(buf, bufsize, "#%02x%02x%02x", rgba.r, rgba.g, rgba.b);
 }
 
-const char* get_annotation_type_name(annotation_type_enum type) {
+const char* get_annotation_type_name(annotation_t* annotation) {
 	const char* result = "";
-	switch(type) {
+	switch(annotation->type) {
 		case ANNOTATION_UNKNOWN_TYPE: default: break;
 		case ANNOTATION_RECTANGLE: result = "Rectangle"; break;
 		case ANNOTATION_POLYGON: result = "Polygon"; break;
 		case ANNOTATION_SPLINE: result = "Spline"; break;
 		case ANNOTATION_POINT: result = "Dot"; break;
+		// ASAP has no open polyline type; two-point lines map onto ASAP's 'Measurement' (ruler) type.
+		case ANNOTATION_LINE: result = (annotation->coordinate_count == 2) ? "Measurement" : "PolyLine"; break;
 	}
 	return result;
 
@@ -479,6 +484,7 @@ void save_asap_xml_annotations(annotation_set_t* annotation_set, const char* fil
 
 		for (i32 group_index = 1 /* Skip group 0 ('None') */; group_index < annotation_set->stored_group_count; ++group_index) {
 			annotation_group_t* group = annotation_set->stored_groups + group_index;
+			if (group->deleted) continue;
 
 			char color_buf[32];
 			asap_xml_print_color(color_buf, sizeof(color_buf), group->color);
@@ -517,8 +523,8 @@ void save_asap_xml_annotations(annotation_set_t* annotation_set, const char* fil
 			char color_buf[32];
 			asap_xml_print_color(color_buf, sizeof(color_buf), annotation->color);
 
-			const char* part_of_group = annotation_set->stored_groups[annotation_set->active_group_indices[annotation->group_id]].name;
-			const char* type_name = get_annotation_type_name(annotation->type);
+			const char* part_of_group = annotation_set->stored_groups[annotation->group_id].name;
+			const char* type_name = get_annotation_type_name(annotation);
 
 			fprintf(fp, "<Annotation Color=\"%s\" Name=\"%s\" PartOfGroup=\"%s\" Type=\"%s\">\n",
 			        color_buf, annotation->name, part_of_group, type_name);

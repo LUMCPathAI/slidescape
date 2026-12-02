@@ -493,6 +493,7 @@ set(SLIDESCAPE_NONGUI_BASE_FILES
         src/platform/work_queue.c
         src/platform/openslide_api.c
         src/utils/stringutils.c
+        src/utils/wildcard.c
         src/utils/mathutils.c
         src/utils/memrw.c
         src/utils/jpeg_decoder.c
@@ -568,6 +569,7 @@ set(VIEWER_SOURCE_FILES
         core/renderer_opengl_shader.c
         core/app_input.cpp
         core/commandline.cpp
+        core/annotation_cli.cpp
         core/scene.cpp
         core/gui.cpp
         core/console.cpp

@@ -299,6 +299,8 @@ void draw_annotation_palette_window();
 void draw_annotation_inspector(app_state_t* app_state, annotation_set_t* annotation_set);
 float area_for_annotation(annotation_t* annotation);
 float length_for_annotation(annotation_t* annotation);
+bool annotation_is_closed_coordinate_shape(annotation_t* annotation);
+const char* annotation_type_display_name(annotation_t* annotation);
 void annotation_recalculate_area_if_necessary(annotation_t* annotation);
 void annotation_recalculate_length_if_necessary(annotation_t* annotation);
 

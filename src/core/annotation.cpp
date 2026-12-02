@@ -98,7 +98,7 @@ static float annotation_mip_tolerance_for_level(i32 level) {
 	return 0.25f * (float)(1 << level);
 }
 
-static bool annotation_is_closed_coordinate_shape(annotation_t* annotation) {
+bool annotation_is_closed_coordinate_shape(annotation_t* annotation) {
 	bool result = !annotation->is_open && annotation->type != ANNOTATION_LINE && annotation->coordinate_count >= 3;
 	return result;
 }
@@ -1344,7 +1344,7 @@ static void draw_annotation_measurement_labels(scene_t* scene, annotation_set_t*
 	}
 }
 
-static const char* annotation_type_display_name(annotation_t* annotation) {
+const char* annotation_type_display_name(annotation_t* annotation) {
 	switch (annotation->type) {
 		case ANNOTATION_RECTANGLE: return "Rectangle";
 		case ANNOTATION_POLYGON: return annotation->is_open ? "Polygon (open)" : "Polygon";

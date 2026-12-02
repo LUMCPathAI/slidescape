@@ -66,6 +66,7 @@ static void win32_load_imgui_fonts() {
 
 	const ImWchar icon_ranges[] = { ICON_MIN_FA, ICON_MAX_FA, 0 };
 	const char* icon_font_filename = "resources/FontAwesome4/font.ttf";
+	// TODO: add custom icon font workflow
 	if (file_exists(icon_font_filename)) {
 		global_icon_font = io.Fonts->AddFontFromFileTTF(icon_font_filename, 40.0f, &font_config, icon_ranges);
 	}

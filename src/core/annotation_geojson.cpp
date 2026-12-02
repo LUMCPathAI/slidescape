@@ -393,15 +393,19 @@ static void geojson_write_properties(FILE* fp, annotation_set_t* annotation_set,
 }
 
 static void geojson_write_feature(FILE* fp, annotation_set_t* annotation_set, annotation_t* annotation) {
+	// Choose the geometry based on the coordinate count as well as the type: a 'polygon' with fewer than 3
+	// coordinates (e.g. a two-point line loaded from an ASAP XML file) is not a valid GeoJSON Polygon.
+	bool write_as_point = (annotation->type == ANNOTATION_POINT || annotation->coordinate_count == 1);
+	bool write_as_line = !write_as_point && (annotation->type == ANNOTATION_LINE || annotation->coordinate_count == 2);
 	const char* geometry_type = "Polygon";
-	if (annotation->type == ANNOTATION_POINT) geometry_type = "Point";
-	else if (annotation->type == ANNOTATION_LINE) geometry_type = "LineString";
+	if (write_as_point) geometry_type = "Point";
+	else if (write_as_line) geometry_type = "LineString";
 
 	fprintf(fp, "    {\n      \"type\": \"Feature\",\n      \"geometry\": {\n        \"type\": \"%s\",\n        \"coordinates\": ", geometry_type);
-	if (annotation->type == ANNOTATION_POINT) {
+	if (write_as_point) {
 		if (annotation->coordinate_count > 0) geojson_write_position(fp, annotation_set, annotation->coordinates[0]);
 		else fprintf(fp, "[]");
-	} else if (annotation->type == ANNOTATION_LINE) {
+	} else if (write_as_line) {
 		fprintf(fp, "[");
 		for (i32 i = 0; i < annotation->coordinate_count; ++i) {
 			if (i > 0) fprintf(fp, ", ");

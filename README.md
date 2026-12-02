@@ -123,6 +123,70 @@ Example: `slidescape 1.mrxs 2.mrxs --export --first-roi`
 Enables saving of annotations within the region of interest (ROI), as specified by the `--roi` or `--first-roi` flags.
 If there any annotations are visible within the ROI, a new annotation file will be created for the output WSI containing those annotations.
 
+#### Converting annotation files
+
+Annotation files can be converted between ASAP-compatible XML and QuPath-compatible GeoJSON in batch:
+```
+slidescape <files or directories> --convert-annotations --to <geojson|xml>
+```
+
+Inputs can be annotation files (`.xml`, `.geojson`, `.json`), slides (the annotation file next to the slide is used),
+or directories (all annotation files in the directory are converted). Coordinates are kept in pixels,
+so no slide is needed for the conversion. Additional flags:
+
+`--output-dir <directory>`
+
+Writes the output files to this directory, instead of next to the input files.
+When used with `--recursive`, the subdirectory structure of the input is preserved.
+
+`--postfix <file name postfix>`
+
+Text to append to the filename before the new extension (default: none). Example: `--postfix .converted` turns `1.xml` into `1.converted.geojson`.
+
+`--recursive`
+
+Also searches subdirectories of input directories.
+
+`--skip-existing`
+
+Skips inputs whose output file already exists. By default, existing output files are replaced, so that converted files
+can simply be regenerated after the source annotations change. An input file is never overwritten.
+
+`--include-group <name>` / `--exclude-group <name>`
+
+Keeps only annotations in the given group(s), or leaves out annotations in the given group(s). Can be repeated.
+Group names are matched as they appear in the input file, before any renaming.
+
+`--rename-group <old name>=<new name>`
+
+Renames a group. If a group with the new name already exists, the two groups are merged. Can be repeated.
+
+Examples:
+```
+slidescape cohort/ --recursive --convert-annotations --to geojson --output-dir qupath/
+slidescape 1.xml --convert-annotations --to geojson --exclude-group None --rename-group "Tumour=Tumor"
+```
+
+Not everything can be represented in both formats: feature values are not stored in GeoJSON,
+and open polylines (lines with more than two points) are written to XML with type `PolyLine`, which ASAP itself does not support.
+Two-point lines are written with ASAP's `Measurement` type. A warning is printed when information would be lost.
+
+#### Measuring annotations
+
+The length, perimeter and area of annotations can be written to a CSV file:
+```
+slidescape <slides, annotation files or directories> --measure-annotations --csv <output.csv>
+```
+
+When a slide is given, its resolution is used and measurements are in micrometers (`um`, areas in square micrometers).
+For annotation files without a slide, measurements are in pixels, unless the resolution is specified with `--input-mpp <micrometers per pixel>`.
+`--recursive` works as described above. An existing CSV file is replaced.
+
+The CSV file has one row per annotation, with the columns `file`, `annotation`, `group`, `type`, `vertices`,
+`length` (open lines), `perimeter` and `area` (closed shapes), `centroid_x`, `centroid_y` (center of the bounding box) and `unit`.
+
+Example: `slidescape cohort/*.mrxs --measure-annotations --csv measurements.csv`
+
 Note that on Windows, the separate build `slidescape_console.exe` should be used instead of the regular `slidescape.exe`,
 in order to make console output visible. See [README_console.txt](doc/README_console.txt) for more information.
 

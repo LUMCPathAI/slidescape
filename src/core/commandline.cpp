@@ -27,6 +27,7 @@
 #include "gui.h" // for global data, TODO: refactor
 #include "stringutils.h"
 #include "tiff_write.h"
+#include "wildcard.h"
 
 app_command_t app_parse_commandline(int argc, const char** argv) {
 	app_command_t app_command = {};
@@ -99,6 +100,68 @@ app_command_t app_parse_commandline(int argc, const char** argv) {
 					break;
 				}
 			}
+		} else if (strcmp(arg, "--convert-annotations") == 0) {
+			app_command.headless = true;
+			app_command.command = COMMAND_CONVERT_ANNOTATIONS;
+		} else if (strcmp(arg, "--measure-annotations") == 0) {
+			app_command.headless = true;
+			app_command.command = COMMAND_MEASURE_ANNOTATIONS;
+		} else if (strcmp(arg, "--to") == 0) {
+			if (++arg_index < argc) {
+				arg = args[arg_index];
+				if (strcasecmp(arg, "geojson") == 0 || strcasecmp(arg, "json") == 0) {
+					app_command.annotations_command.output_format = ANNOTATION_FILE_FORMAT_GEOJSON;
+				} else if (strcasecmp(arg, "xml") == 0 || strcasecmp(arg, "asap") == 0) {
+					app_command.annotations_command.output_format = ANNOTATION_FILE_FORMAT_ASAP_XML;
+				} else {
+					console_print_error("--to: unknown annotation format '%s' (expected 'geojson' or 'xml')\n", arg);
+					app_command.argument_error = true;
+				}
+			} else {
+				console_print_error("--to expects a format ('geojson' or 'xml')\n");
+				app_command.argument_error = true;
+			}
+		} else if (strcmp(arg, "--output-dir") == 0 || strcmp(arg, "--csv") == 0 ||
+		           strcmp(arg, "--include-group") == 0 || strcmp(arg, "--exclude-group") == 0 ||
+		           strcmp(arg, "--rename-group") == 0 || strcmp(arg, "--postfix") == 0 || strcmp(arg, "--input-mpp") == 0) {
+			// Options for --convert-annotations / --measure-annotations
+			// (--postfix following --export is handled by the export options above)
+			if (++arg_index >= argc) {
+				console_print_error("%s expects a value\n", arg);
+				app_command.argument_error = true;
+				break;
+			}
+			const char* value = args[arg_index];
+			app_command_annotations_t* opts = &app_command.annotations_command;
+			if (strcmp(arg, "--output-dir") == 0) {
+				opts->output_dir = value;
+			} else if (strcmp(arg, "--csv") == 0) {
+				opts->csv_path = value;
+			} else if (strcmp(arg, "--include-group") == 0) {
+				arrput(opts->include_groups, value);
+			} else if (strcmp(arg, "--exclude-group") == 0) {
+				arrput(opts->exclude_groups, value);
+			} else if (strcmp(arg, "--rename-group") == 0) {
+				const char* equals = strchr(value, '=');
+				if (!equals || equals == value || equals[1] == '\0') {
+					console_print_error("--rename-group expects OLD=NEW, got '%s'\n", value);
+					app_command.argument_error = true;
+				} else {
+					arrput(opts->rename_groups, value);
+				}
+			} else if (strcmp(arg, "--postfix") == 0) {
+				opts->postfix = value;
+			} else if (strcmp(arg, "--input-mpp") == 0) {
+				opts->input_mpp = (float)atof(value);
+				if (!(opts->input_mpp > 0.0f)) {
+					console_print_error("--input-mpp expects a positive number, got '%s'\n", value);
+					app_command.argument_error = true;
+				}
+			}
+		} else if (strcmp(arg, "--skip-existing") == 0) {
+			app_command.annotations_command.skip_existing = true;
+		} else if (strcmp(arg, "--recursive") == 0) {
+			app_command.annotations_command.recursive = true;
 		} else  if (strcmp(arg, "--verbose") == 0) {
 			is_verbose_mode = true;
 		} else if (strcmp(arg, "--dicomweb-username") == 0) {
@@ -153,10 +216,42 @@ app_command_t app_parse_commandline(int argc, const char** argv) {
 
 
 
+#if WINDOWS
+	// The Windows command prompt and PowerShell don't expand wildcards (the shell does this on macOS and Linux).
+	// NOTE: the expanded strings are intentionally kept alive for the lifetime of the process.
+	if (arrlen(app_command.inputs) > 0) {
+		char** expanded = expand_wildcard_paths(app_command.inputs, (i32)arrlen(app_command.inputs), true);
+		arrfree(app_command.inputs);
+		for (i32 i = 0; i < arrlen(expanded); ++i) arrput(app_command.inputs, expanded[i]);
+		arrfree(expanded);
+	}
+	if (arrlen(app_command.overlay_inputs) > 0) {
+		char** expanded = expand_wildcard_paths(app_command.overlay_inputs, (i32)arrlen(app_command.overlay_inputs), true);
+		arrfree(app_command.overlay_inputs);
+		for (i32 i = 0; i < arrlen(expanded); ++i) arrput(app_command.overlay_inputs, expanded[i]);
+		arrfree(expanded);
+	}
+#endif
+
 	if ((app_command.replay_path && (app_command.record_replay_path || arrlen(app_command.inputs) || arrlen(app_command.overlay_inputs))) ||
 	    (app_command.headless && (app_command.replay_path || app_command.record_replay_path || app_command.profile_path))) {
 		console_print_error("Replay/profile options require the graphical viewer; playback cannot be combined with recording or input files.\n");
 		app_command.argument_error = true;
+	}
+	if (app_command.command == COMMAND_CONVERT_ANNOTATIONS || app_command.command == COMMAND_MEASURE_ANNOTATIONS) {
+		const char* command_name = (app_command.command == COMMAND_CONVERT_ANNOTATIONS) ? "--convert-annotations" : "--measure-annotations";
+		if (arrlen(app_command.inputs) == 0) {
+			console_print_error("%s expects at least one input file or directory\n", command_name);
+			app_command.argument_error = true;
+		}
+		if (app_command.command == COMMAND_CONVERT_ANNOTATIONS && app_command.annotations_command.output_format == ANNOTATION_FILE_FORMAT_NONE) {
+			console_print_error("--convert-annotations requires an output format: --to geojson or --to xml\n");
+			app_command.argument_error = true;
+		}
+		if (app_command.command == COMMAND_MEASURE_ANNOTATIONS && !app_command.annotations_command.csv_path) {
+			console_print_error("--measure-annotations requires an output file: --csv <filename>\n");
+			app_command.argument_error = true;
+		}
 	}
 	if (app_command.profile_path &&
 	    ((app_command.replay_path && strcmp(app_command.profile_path, app_command.replay_path) == 0) ||
@@ -243,6 +338,10 @@ int app_command_execute(app_state_t* app_state) {
 		if (command->headless) {
 			return app_load_commandline_inputs(app_state) ? 0 : 1;
 		}
+	} else if (command->command == COMMAND_CONVERT_ANNOTATIONS) {
+		return annotation_cli_convert(app_state);
+	} else if (command->command == COMMAND_MEASURE_ANNOTATIONS) {
+		return annotation_cli_measure(app_state);
 	} else if (command->command == COMMAND_EXPORT) {
 		for (i32 i = 0; i < arrlen(command->inputs); ++i) {
 			console_print("input: %s\n", command->inputs[i]);

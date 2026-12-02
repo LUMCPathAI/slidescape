@@ -19,6 +19,7 @@ add_executable(slidescape_tests
         test_ssi.cpp
         test_support.cpp
         test_stringutils.cpp
+        test_wildcard.cpp
         test_tile_buffer_pool.cpp
         test_tile_cache.cpp
         test_work_queue.cpp

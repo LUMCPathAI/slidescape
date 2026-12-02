@@ -209,12 +209,27 @@ typedef enum command_enum {
 	COMMAND_NONE,
 	COMMAND_PRINT_VERSION,
 	COMMAND_EXPORT,
+	COMMAND_CONVERT_ANNOTATIONS,
+	COMMAND_MEASURE_ANNOTATIONS,
 } command_enum;
 
 typedef enum command_export_error_enum {
 	COMMAND_EXPORT_ERROR_NONE,
 	COMMAND_EXPORT_ERROR_NO_ROI,
 } command_export_error_enum;
+
+typedef struct app_command_annotations_t {
+	annotation_file_format_enum output_format; // --to
+	const char* output_dir;                    // --output-dir
+	const char* postfix;                       // --postfix
+	const char* csv_path;                      // --csv
+	float input_mpp;                           // --input-mpp (resolution of annotation files given without a slide)
+	bool skip_existing;                        // --skip-existing (by default, existing output files are replaced)
+	bool recursive;                            // --recursive
+	const char** include_groups;               // --include-group (array)
+	const char** exclude_groups;               // --exclude-group (array)
+	const char** rename_groups;                // --rename-group OLD=NEW (array)
+} app_command_annotations_t;
 
 typedef struct app_command_t app_command_t;
 struct app_command_t {
@@ -231,6 +246,7 @@ struct app_command_t {
 		bool with_annotations;
 		command_export_error_enum error;
 	} export_command;
+	app_command_annotations_t annotations_command;
 	const char* dicomweb_username;
 	const char* dicomweb_password;
 	const char** inputs; // array
@@ -325,6 +341,10 @@ app_command_t app_parse_commandline(int argc, const char** argv);
 void app_command_execute_immediately(app_command_t* app_command);
 bool app_load_commandline_inputs(app_state_t* app_state);
 int app_command_execute(app_state_t* app_state);
+
+// annotation_cli.cpp
+int annotation_cli_convert(app_state_t* app_state);
+int annotation_cli_measure(app_state_t* app_state);
 
 // isyntax_streamer.cpp
 void isyntax_stream_image_tiles(isyntax_streamer_t* tile_streamer, isyntax_t* isyntax);
