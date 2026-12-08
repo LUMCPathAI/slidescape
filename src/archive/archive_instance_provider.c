@@ -11,6 +11,7 @@
 #include "archive_instance_provider.h"
 
 #include "archive_database.h"
+#include "archive_s3.h"
 #include "archive_metadata.h"
 #include "archive_object.h"
 #include "archive_mrxs_adapter.h"
@@ -81,7 +82,7 @@ typedef struct archive_provider_cache_entry_t {
 	u32 shell_instance_index;
 	archive_provider_shell_cache_entry_t* shared_shell;
 	archive_shell_instance_t instance;
-	file_handle_t source_file;
+	source_blob_t source_blob;
 	archive_shell_payload_range_t* payload_ranges;
 	size_t payload_bytes;
 } archive_provider_cache_entry_t;
@@ -145,7 +146,7 @@ static void archive_provider_cache_entry_destroy(archive_provider_cache_entry_t*
 	if (!entry || !entry->occupied) return;
 	archive_provider_payload_bytes -= entry->payload_bytes;
 	free(entry->payload_ranges);
-	file_handle_close(entry->source_file);
+	source_blob_close(&entry->source_blob);
 	if (entry->shared_shell) {
 		ASSERT(entry->shared_shell->occupied &&
 		       entry->shared_shell->refcount > 0);
@@ -344,6 +345,17 @@ static bool archive_provider_source_path(
 		archive_repository_make_path(
 			repository, record->object_key, path,
 			ARCHIVE_PATH_CAPACITY);
+}
+
+static bool archive_provider_open_s3_object(source_blob_t* blob, const archive_instance_record_t* record) {
+	/* Bind the published hash to its immutable object, regardless of provider. */
+	char expected[96];
+	if (strlen(record->object_sha256) != 64 || strspn(record->object_sha256, "0123456789abcdef") != 64) {
+		return false;
+	}
+	snprintf(expected, sizeof(expected), "objects/sha256/%.2s/%s", record->object_sha256, record->object_sha256);
+	return strcmp(record->object_key, expected) == 0 &&
+		archive_s3_open_object(blob, record->object_key, record->object_byte_size);
 }
 
 static bool archive_provider_read_exact_file(const char* path, u64 expected_size,
@@ -1057,7 +1069,9 @@ archive_provider_shared_shell_acquire_locked(
 	bool is_zip = success && ((is_mrxs && instance.provider_parameter_version == ARCHIVE_MRXS_ZIP_ADAPTER_VERSION) ||
 		(is_part10 && instance.provider_parameter_version == ARCHIVE_DICOM_ZIP_PARAMETER_VERSION));
 	char blob_path[ARCHIVE_PATH_CAPACITY] = {0};
-	if (is_zip) success = archive_provider_source_path(repository, record, blob_path);
+	if (is_zip) {
+		success = archive_provider_source_path(repository, record, blob_path);
+	}
 	archive_provider_mrxs_sources_t* mrxs_sources =
 		success && is_mrxs && !is_zip ?
 		archive_provider_open_mrxs_sources(
@@ -1133,6 +1147,15 @@ archive_provider_shared_shell_acquire_locked(
 	available->shell = shell;
 	available->mrxs_sources = mrxs_sources;
 	if (is_zip) {
+		/* Creating the remote handle only binds the immutable key. All network I/O
+		   happens later, after the cache mutex has been released. */
+		if (repository->s3_reads && !record->external_path[0] && !archive_provider_open_s3_object(&available->blob, record)) {
+			available->refcount = 0;
+			archive_provider_shell_cache_entry_destroy(available);
+			platform_mutex_unlock(&archive_provider_cache_mutex);
+			archive_provider_set_error(error, error_capacity, "invalid S3 object locator or out of memory");
+			return NULL;
+		}
 		snprintf(available->blob_path, sizeof(available->blob_path), "%s", blob_path);
 		available->blob_size = record->object_byte_size;
 	}
@@ -1185,7 +1208,7 @@ static archive_provider_cache_entry_t* archive_provider_instance_cache_acquire_l
 	platform_mutex_unlock(&archive_provider_cache_mutex);
 
 	char source_path[ARCHIVE_PATH_CAPACITY];
-	file_handle_t source_file = 0;
+	source_blob_t source_blob = {0};
 	archive_shell_payload_range_t* payload_ranges = NULL;
 	size_t payload_bytes = 0;
 	archive_shell_instance_t instance = {0};
@@ -1214,8 +1237,12 @@ static archive_provider_cache_entry_t* archive_provider_instance_cache_acquire_l
 				"or is unavailable");
 	}
 	if (success && is_part10 && !shared_shell->blob_path[0]) {
-		source_file = open_file_handle_for_simultaneous_access(source_path);
-		success = source_file != 0;
+		/* A loose series can share one shell across multiple independent objects. */
+		if (repository->s3_reads && !record->external_path[0]) {
+			success = archive_provider_open_s3_object(&source_blob, record);
+		} else {
+			success = source_blob_open_local(&source_blob, source_path) && source_blob.size == record->object_byte_size;
+		}
 	}
 	/* Only delta offsets need expansion for constant-time frame access. */
 	if (success && is_part10 &&
@@ -1233,7 +1260,7 @@ static archive_provider_cache_entry_t* archive_provider_instance_cache_acquire_l
 				payload_ranges, instance.frame_count);
 	}
 	if (!success) {
-		file_handle_close(source_file);
+		source_blob_close(&source_blob);
 		free(payload_ranges);
 		archive_provider_release_load_bytes(0, payload_bytes);
 		archive_provider_shell_cache_release(shared_shell);
@@ -1255,7 +1282,7 @@ static archive_provider_cache_entry_t* archive_provider_instance_cache_acquire_l
 			++entry->refcount;
 			entry->last_used = ++archive_provider_cache_clock;
 			platform_mutex_unlock(&archive_provider_cache_mutex);
-			file_handle_close(source_file);
+			source_blob_close(&source_blob);
 			free(payload_ranges);
 			archive_provider_release_load_bytes(0, payload_bytes);
 			archive_provider_shell_cache_release(shared_shell);
@@ -1267,7 +1294,7 @@ static archive_provider_cache_entry_t* archive_provider_instance_cache_acquire_l
 	}
 	if (!available) {
 		platform_mutex_unlock(&archive_provider_cache_mutex);
-		file_handle_close(source_file);
+		source_blob_close(&source_blob);
 		free(payload_ranges);
 		archive_provider_release_load_bytes(0, payload_bytes);
 		archive_provider_shell_cache_release(shared_shell);
@@ -1286,7 +1313,7 @@ static archive_provider_cache_entry_t* archive_provider_instance_cache_acquire_l
 	available->shell_instance_index = record->shell_instance_index;
 	available->shared_shell = shared_shell;
 	available->instance = instance;
-	available->source_file = source_file;
+	available->source_blob = source_blob;
 	available->payload_ranges = payload_ranges;
 	available->payload_bytes = payload_bytes;
 	platform_mutex_unlock(&archive_provider_cache_mutex);
@@ -1535,8 +1562,9 @@ static bool archive_provider_read_blob(archive_provider_shell_cache_entry_t* sha
 		u64 offset, void* data, size_t size) {
 	platform_mutex_lock(&archive_provider_cache_mutex);
 	if (!shared->blob.read && shared->blob_path[0]) {
-		if (source_blob_open_local(&shared->blob, shared->blob_path) && shared->blob.size != shared->blob_size)
+		if (source_blob_open_local(&shared->blob, shared->blob_path) && shared->blob.size != shared->blob_size) {
 			source_blob_close(&shared->blob);
+		}
 	}
 	source_file_t view = {0};
 	bool success = source_file_view(&shared->blob, 0, shared->blob_size, &view);
@@ -1544,45 +1572,57 @@ static bool archive_provider_read_blob(archive_provider_shell_cache_entry_t* sha
 	return success && source_file_read(&view, offset, data, size) == SOURCE_READ_OK;
 }
 
-static bool archive_provider_read_shell_frame(
-		const archive_provider_cache_entry_t* entry, u32 frame_index,
-		u8** data, size_t* size) {
-	if (!entry || !data || !size) return false;
-	*data = NULL;
-	*size = 0;
-	if (frame_index >= entry->instance.frame_count)
-		return false;
-	archive_shell_payload_range_t range = {0};
-	if (entry->payload_ranges) {
-		range = entry->payload_ranges[frame_index];
-	} else if (!archive_shell_get_payload_range(
-			&entry->shared_shell->shell, &entry->instance, frame_index, &range)) {
+static bool archive_provider_frame_range(const archive_provider_cache_entry_t* entry, u32 frame_index,
+		archive_shell_payload_range_t* range) {
+	if (frame_index >= entry->instance.frame_count) {
 		return false;
 	}
-	if (
-	    range.source_index != entry->instance.source_index ||
-	    range.size > ARCHIVE_PROVIDER_MAX_FRAME_SIZE) return false;
+	if (entry->payload_ranges) {
+		*range = entry->payload_ranges[frame_index];
+	} else if (!archive_shell_get_payload_range(&entry->shared_shell->shell, &entry->instance, frame_index, range)) {
+		return false;
+	}
+	return range->source_index == entry->instance.source_index && range->size &&
+		range->size <= ARCHIVE_PROVIDER_MAX_FRAME_SIZE;
+}
+
+static bool archive_provider_read_payload(archive_provider_cache_entry_t* entry,
+		u64 offset, u8* dest, size_t size) {
+	if (entry->shared_shell->blob_path[0]) {
+		return archive_provider_read_blob(entry->shared_shell, offset, dest, size);
+	}
+	source_file_t view = {&entry->source_blob, 0, entry->source_blob.size};
+	return source_file_read(&view, offset, dest, size) == SOURCE_READ_OK;
+}
+
+static size_t archive_provider_unpack_frame(const archive_shell_instance_t* instance, u8* bytes, size_t size) {
+	if (instance->payload_is_encapsulated) {
+		i64 payload = dicom_defragment_encapsulated_pixel_data_frame(bytes, (i64)size);
+		if (payload <= 0 || (u64)payload > size) {
+			return 0;
+		}
+		return (size_t)payload;
+	}
+	return size;
+}
+
+static bool archive_provider_read_shell_frame(archive_provider_cache_entry_t* entry, u32 frame_index,
+		u8** data, size_t* size) {
+	archive_shell_payload_range_t range;
+	if (!archive_provider_frame_range(entry, frame_index, &range)) {
+		return false;
+	}
 	u8* encoded = malloc(range.size);
-	if (!encoded) return false;
-	bool read = entry->shared_shell->blob_path[0] ?
-		archive_provider_read_blob(entry->shared_shell, range.offset, encoded, range.size) :
-		file_handle_read_at_offset(encoded, entry->source_file, range.offset, range.size) == range.size;
-	if (!read) {
+	if (!encoded || !archive_provider_read_payload(entry, range.offset, encoded, range.size)) {
 		free(encoded);
 		return false;
 	}
-	size_t encoded_size = range.size;
-	if (entry->instance.payload_is_encapsulated) {
-		i64 payload_size =
-			dicom_defragment_encapsulated_pixel_data_frame(encoded, (i64)encoded_size);
-		if (payload_size <= 0 || payload_size > ARCHIVE_PROVIDER_MAX_FRAME_SIZE) {
-			free(encoded);
-			return false;
-		}
-		encoded_size = (size_t)payload_size;
+	*size = archive_provider_unpack_frame(&entry->instance, encoded, range.size);
+	if (!*size) {
+		free(encoded);
+		return false;
 	}
 	*data = encoded;
-	*size = encoded_size;
 	return true;
 }
 
@@ -1772,8 +1812,70 @@ bool archive_instance_provider_get_frame(const archive_repository_t* repository,
 	return false;
 }
 
+/* Read an ascending contiguous prefix in one operation. The HTTP handler keeps
+ * the complete group alive through the multipart write. Never fetch gaps, and
+ * bound each group so a large request still checks its deadline between reads. */
+i32 archive_instance_provider_get_frame_run(const archive_repository_t* repository,
+		const archive_instance_record_t* record, const u32* numbers, i32 count,
+		const archive_frame_representation_t* representation, archive_instance_frame_t* frames,
+		char* error, size_t error_capacity) {
+	if (count < 1) {
+		return 0;
+	}
+	if (count == 1 || representation->source != ARCHIVE_FRAME_REPRESENTATION_STORED) {
+		return archive_instance_provider_get_frame(repository, record, numbers[0], representation,
+			frames, error, error_capacity) ? 1 : 0;
+	}
+	archive_provider_cache_entry_t* entry = archive_provider_instance_cache_acquire(repository, record, error, error_capacity);
+	if (!entry) {
+		return 0;
+	}
+	archive_shell_payload_range_t ranges[8];
+	size_t total = 0;
+	i32 run = 0;
+	const char* media = archive_frame_media_type_for_transfer_syntax(entry->instance.transfer_syntax_uid);
+	if (media && strcmp(media, representation->media_type) == 0 &&
+	    strcmp(entry->instance.transfer_syntax_uid, representation->transfer_syntax_uid) == 0) {
+		while (run < count && run < COUNT(ranges)) {
+			archive_shell_payload_range_t* next = ranges + run;
+			if (!archive_provider_frame_range(entry, numbers[run] - 1, next)) {
+				break;
+			}
+			if (run && (next->offset < ranges[0].offset || next->offset - ranges[0].offset != total ||
+			            total + next->size > MEGABYTES(1))) {
+				break;
+			}
+			total += next->size;
+			++run;
+		}
+	}
+	u8* buffer = run ? malloc(total) : NULL;
+	bool ok = buffer && archive_provider_read_payload(entry, ranges[0].offset, buffer, total);
+	size_t at = 0;
+	for (i32 i = 0; ok && i < run; ++i) {
+		frames[i].data = buffer + at;
+		frames[i].borrows_data = i > 0;
+		frames[i].size = archive_provider_unpack_frame(&entry->instance, buffer + at, ranges[i].size);
+		ok = frames[i].size > 0;
+		snprintf(frames[i].media_type, sizeof(frames[i].media_type), "%s", media);
+		snprintf(frames[i].transfer_syntax_uid, sizeof(frames[i].transfer_syntax_uid), "%s",
+		         entry->instance.transfer_syntax_uid);
+		at += ranges[i].size;
+	}
+	archive_provider_cache_release(entry);
+	if (!ok) {
+		free(buffer);
+		memset(frames, 0, run * sizeof(*frames));
+		archive_provider_set_error(error, error_capacity, "stored frame range unavailable");
+		return 0;
+	}
+	return run;
+}
+
 void archive_instance_frame_destroy(archive_instance_frame_t* frame) {
 	if (!frame) return;
-	free(frame->data);
+	if (!frame->borrows_data) {
+		free(frame->data);
+	}
 	memset(frame, 0, sizeof(*frame));
 }

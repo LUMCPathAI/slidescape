@@ -165,7 +165,8 @@ static replay_result_t execute_replay_command(void* userdata, const replay_comma
 	switch (command->kind) {
 		case REPLAY_OPEN: {
 			console_print("Replay: open '%s'.\n", command->path);
-			if (!load_generic_file(app, command->path, 0) || !arrlen(app->loaded_images)) {
+			bool opened = app_load_replay_input(app, command->path);
+			if (!opened || !arrlen(app->loaded_images)) {
 				return REPLAY_ERROR;
 			}
 			break;

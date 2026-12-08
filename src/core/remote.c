@@ -379,11 +379,6 @@ static bool remote_request_was_cancelled(const remote_request_options_t* options
 	       *options->cancellation_generation != options->expected_generation;
 }
 
-static void remote_request_set_error(const remote_request_options_t* options,
-                                     http_response_error_t error) {
-	if (options && options->out_error) *options->out_error = error;
-}
-
 static http_response_t* remote_connection_request_http_impl(
 	tls_connection_t* connection, const char* host, remote_http_method_t method,
 	const char* path, const char* accept, const char* content_type,
@@ -450,7 +445,8 @@ static http_response_t* remote_connection_request_http_impl(
     }
 
 	http_response_parser_t parser = {0};
-	if (!http_response_parser_init(&parser, options ? options->max_response_body_size : 0)) {
+	if (!http_response_parser_init_into(&parser, options ? options->max_response_body_size : 0,
+	                                    options ? options->body_destination : NULL)) {
 		remote_request_set_error(options, HTTP_RESPONSE_ERROR_PARSE);
 		return NULL;
 	}
@@ -520,7 +516,7 @@ http_response_t* remote_connection_request_http(
 	http_response_t* response = remote_connection_request_http_impl(
 		connection, host, method, path, accept, content_type, body, body_size,
 		extra_headers, close_after_request, options);
-	profiler_worker_io_end(profile_start, response ? response->buffer.used_size : 0);
+	profiler_worker_io_end(profile_start, response ? response->content_length : 0);
 	return response;
 }
 
@@ -538,87 +534,6 @@ http_response_t* remote_connection_request_with_headers(tls_connection_t* connec
                                                         bool close_after_request) {
     return remote_connection_request_with_headers_and_options(
         connection, host, path, accept, extra_headers, close_after_request, NULL);
-}
-
-static bool remote_build_credential_headers(char* headers, size_t headers_size,
-		const char* api_token, const char* cookie_header) {
-	if (!headers || headers_size == 0 ||
-	    (api_token && strpbrk(api_token, "\r\n")) ||
-	    (cookie_header && strpbrk(cookie_header, "\r\n"))) {
-		return false;
-	}
-	headers[0] = '\0';
-	size_t used = 0;
-	if (api_token && api_token[0]) {
-		i32 written = snprintf(headers + used, headers_size - used,
-		                       "Authorization: Bearer %s\r\n", api_token);
-		if (written < 0 || (size_t)written >= headers_size - used) return false;
-		used += (size_t)written;
-	}
-	if (cookie_header && cookie_header[0]) {
-		i32 written = snprintf(headers + used, headers_size - used,
-		                       "Cookie: %s\r\n", cookie_header);
-		if (written < 0 || (size_t)written >= headers_size - used) return false;
-	}
-	return true;
-}
-
-http_response_t* remote_connection_request(tls_connection_t* connection, const char* host, const char* path, const char* api_token, const char* cookie_header, bool close_after_request) {
-    char headers[6144] = "";
-	if (!remote_build_credential_headers(headers, sizeof(headers), api_token, cookie_header)) return NULL;
-    return remote_connection_request_with_headers(connection, host, path,
-                                                  "application/json,image/jpeg,*/*",
-                                                  headers, close_after_request);
-}
-
-http_response_t* open_remote_uri_with_extra_headers_and_options(
-		const char* uri, const char* api_token, const char* cookie_header,
-		const remote_request_options_t* options) {
-	remote_request_set_error(options, HTTP_RESPONSE_ERROR_NONE);
-
-    remote_url_t url_info = {};
-    if (!remote_url_parse(&url_info, uri)) {
-        console_print_error("Error parsing URI \"%s\"\n", uri);
-		remote_request_set_error(options, HTTP_RESPONSE_ERROR_INVALID_REQUEST);
-        return NULL;
-    }
-	if (!remote_url_protocol_equals(url_info.protocol, "https")) {
-		console_print_error("Refusing non-HTTPS remote URI\n");
-		remote_request_set_error(options, HTTP_RESPONSE_ERROR_INVALID_REQUEST);
-		return NULL;
-	}
-
-	char headers[6144];
-	if (!remote_build_credential_headers(headers, sizeof(headers), api_token, cookie_header)) {
-		console_print_error("Remote HTTP credentials are invalid or too large\n");
-		remote_request_set_error(options, HTTP_RESPONSE_ERROR_INVALID_REQUEST);
-		return NULL;
-	}
-
-	console_print_verbose("Sending remote HTTP request; credentials and URI are redacted.\n");
-
-    i32 portno = atoi(url_info.port);
-    tls_connection_t* connection = open_remote_connection(url_info.site, portno, alloca(sizeof(tls_connection_t)));
-    if (!connection) {
-		remote_request_set_error(options, HTTP_RESPONSE_ERROR_CONNECTION);
-        return NULL;
-    }
-
-	http_response_t* response = remote_connection_request_with_headers_and_options(
-		connection, url_info.host_header, url_info.path,
-		"application/json,image/jpeg,*/*", headers, true, options);
-	close_remote_connection(connection);
-    return response;
-}
-
-http_response_t* open_remote_uri_with_extra_headers(const char* uri, const char* api_token,
-		const char* cookie_header) {
-	return open_remote_uri_with_extra_headers_and_options(uri, api_token, cookie_header, NULL);
-}
-
-http_response_t* open_remote_uri(app_state_t *app_state, const char *uri, const char* api_token) {
-    (void)app_state;
-    return open_remote_uri_with_extra_headers(uri, api_token, NULL);
 }
 
 void http_response_destroy(http_response_t* response) {

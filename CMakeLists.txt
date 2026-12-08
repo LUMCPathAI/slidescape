@@ -512,6 +512,7 @@ set(SLIDESCAPE_NONGUI_BASE_FILES
         src/core/tile_loader.c
         src/core/http_request.c
         src/core/http_response_parser.c
+        src/core/remote.c
         src/core/remote_url.c
         src/core/ssi_protocol.c
         src/core/ssi_transport.c
@@ -549,9 +550,11 @@ target_compile_definitions(slidescape_nongui PRIVATE
         USE_CONSOLE_LOGGING=1
         ISYNTAX_JPEG_DECODER_USE_LIBJPEG=1
 )
-target_link_libraries(slidescape_nongui PUBLIC slidescape_openjpeg)
+target_link_libraries(slidescape_nongui PRIVATE slidescape_openjpeg slidescape_tls)
 if (WIN32)
-    target_link_libraries(slidescape_nongui PUBLIC psapi)
+    target_link_libraries(slidescape_nongui PRIVATE psapi crypt32)
+elseif (APPLE)
+    target_link_libraries(slidescape_nongui PRIVATE "-framework Security" "-framework CoreFoundation")
 endif()
 
 
@@ -577,7 +580,7 @@ set(VIEWER_SOURCE_FILES
         core/annotation_asap_xml.cpp
         core/annotation_geojson.cpp
         core/ini.c
-        core/remote.c
+        core/slide_score_http.c
         core/dicomweb_client.c
         core/slide_score.c
         core/ssi_client.c
@@ -790,6 +793,7 @@ set(SLIDESCAPE_ARCHIVE_CORE_FILES
         src/archive/archive_mrxs_adapter.c
         src/archive/archive_representation.c
         src/archive/archive_instance_provider.c
+        src/archive/archive_s3.c
         src/dicom/dicom_uid.c
 )
 if (NOT(APPLE AND SLIDESCAPE_ARCHIVE_USE_COMMONCRYPTO))
@@ -797,7 +801,7 @@ if (NOT(APPLE AND SLIDESCAPE_ARCHIVE_USE_COMMONCRYPTO))
 endif()
 add_library(slidescape_archive_core STATIC ${SLIDESCAPE_ARCHIVE_CORE_FILES})
 target_include_directories(slidescape_archive_core PUBLIC src/archive)
-target_link_libraries(slidescape_archive_core PRIVATE slidescape_sqlite)
+target_link_libraries(slidescape_archive_core PRIVATE slidescape_sqlite slidescape_nongui slidescape_crypto)
 if (APPLE AND SLIDESCAPE_ARCHIVE_USE_COMMONCRYPTO)
     find_library(SECURITY_FRAMEWORK Security)
     if (NOT SECURITY_FRAMEWORK)
@@ -826,12 +830,20 @@ endif()
 
 add_executable(dicom_dict_gen
         ${BASE_FILES}
+        src/platform/platform_mutex.c # TODO: audit why these are now necessary to include
+        src/utils/profiler.c # TODO: audit why these are now necessary to include
+        src/utils/timerutils.c # TODO: audit why these are now necessary to include
         src/dicom/dicom_dict_gen.c
         src/utils/memrw.c
         src/utils/stringutils.c
         src/third_party/yxml.c
         src/third_party/lz4.c
         )
+if (WIN32)
+    target_link_libraries(dicom_dict_gen PRIVATE psapi) # TODO: audit why these are now necessary to include
+else()
+    target_link_libraries(dicom_dict_gen PRIVATE Threads::Threads) # TODO: audit why these are now necessary to include
+endif()
 slidescape_enable_process_allocator(dicom_dict_gen)
 
 include(CTest)

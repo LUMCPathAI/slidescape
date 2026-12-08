@@ -84,6 +84,7 @@ static archive_repository_status_t archive_validate_root(archive_repository_t* r
 		archive_set_error(error, error_capacity, "repository root is required");
 		return ARCHIVE_REPOSITORY_INVALID_ARGUMENT;
 	}
+	repository->s3_reads = false;
 	int length = snprintf(repository->root, sizeof(repository->root), "%s", root);
 	if (length < 0 || (size_t)length >= sizeof(repository->root)) {
 		archive_set_error(error, error_capacity, "repository path is too long");

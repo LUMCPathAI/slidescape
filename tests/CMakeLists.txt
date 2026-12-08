@@ -44,7 +44,7 @@ target_compile_definitions(slidescape_tests PRIVATE
 if (WIN32)
         target_compile_definitions(slidescape_tests PRIVATE NOMINMAX) # prevent Windows SDK's min and max macro definitions colliding with std::min and std::max
 endif()
-target_link_libraries(slidescape_tests PRIVATE slidescape_nongui slidescape_jpeg slidescape_archive_core)
+target_link_libraries(slidescape_tests PRIVATE slidescape_archive_core slidescape_nongui slidescape_jpeg)
 slidescape_enable_process_allocator(slidescape_tests)
 if (WIN32)
         target_link_libraries(slidescape_tests PRIVATE winmm psapi)
@@ -67,6 +67,10 @@ endif()
 
 if (BUILD_SLIDESCAPE_ARCHIVE)
         if (Python3_Interpreter_FOUND)
+                add_test(NAME slidescape_archive_s3
+                        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_archive_s3.py"
+                        "$<TARGET_FILE:slidescape_archive>")
+                set_tests_properties(slidescape_archive_s3 PROPERTIES TIMEOUT 90 LABELS "archive;loopback")
                 add_test(NAME slidescape_archive_integration
                         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_archive_integration.py"
                         "$<TARGET_FILE:slidescape_archive>")
@@ -79,6 +83,7 @@ add_executable(dicomweb_probe
         test_stb_sprintf.cpp
         test_support.cpp
 )
+target_compile_definitions(dicomweb_probe PRIVATE USE_CONSOLE_LOGGING=1)
 target_include_directories(dicomweb_probe PRIVATE
         ../src
         ../src/dicom

@@ -23,10 +23,6 @@ http_response_t* open_remote_uri_with_extra_headers_and_options(
 	return NULL;
 }
 
-void http_response_destroy(http_response_t* response) {
-	(void)response;
-}
-
 void unload_all_images(app_state_t* app_state) {
 	(void)app_state;
 }

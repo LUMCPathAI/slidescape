@@ -43,7 +43,7 @@ performance comparisons. The CSV records the actual viewport and display scale.
 
 | Command | Arguments | Behavior |
 | --- | --- | --- |
-| `open` | UTF-8 path | Open/replace the base slide through the normal file-loading path. |
+| `open` | UTF-8 path or HTTP(S) DICOMweb series URL | Open a local slide or a DICOMweb series. A replay opens remote series without credentials. |
 | `wait` | None | Wait for file initialization/indexing, then reset the timestamp origin to zero. |
 | `camera` | float x, float y, optional float zoom | Set the target view. Coordinates are the camera center in scene micrometres. Zoom is the viewer's log2 downsample position: 0 = native resolution, 1 = 2× downsample. |
 | `close` | None | Close the loaded images through the normal close path. |

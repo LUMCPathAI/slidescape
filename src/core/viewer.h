@@ -308,6 +308,7 @@ bool load_generic_file(app_state_t* app_state, const char* filename, u32 filetyp
 bool load_dicom_file_from_directory(app_state_t* app_state, const char* filename,
 		const char* directory, u32 filetype_hint);
 bool app_load_input(app_state_t* app_state, const char* input, u32 filetype_hint);
+bool app_load_replay_input(app_state_t* app_state, const char* input);
 bool app_get_slide_score_api_key_filename(char* buffer, size_t buffer_size);
 void app_read_slide_score_api_key(char* buffer, size_t buffer_size);
 bool app_write_slide_score_api_key(const char* api_key);

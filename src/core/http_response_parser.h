@@ -39,6 +39,8 @@ typedef struct http_response_t {
 	size_t content_length;
 	i32 status_code;
 	char content_type[256];
+	char content_range[96];
+	unsigned content_range_count;
 	bool connection_reusable;
 } http_response_t;
 
@@ -46,6 +48,7 @@ typedef struct http_response_parser_t {
 	http_parser parser;
 	http_response_t* response;
 	size_t max_body_size;
+	u8* body_destination;
 	http_response_error_t error;
 	bool message_complete;
 	bool last_was_header_value;
@@ -58,6 +61,7 @@ typedef struct http_response_parser_t {
 } http_response_parser_t;
 
 bool http_response_parser_init(http_response_parser_t* parser, size_t max_body_size);
+bool http_response_parser_init_into(http_response_parser_t* parser, size_t max_body_size, void* destination);
 bool http_response_parser_execute(http_response_parser_t* parser, const void* data, size_t size);
 void http_response_parser_finish(http_response_parser_t* parser);
 http_response_t* http_response_parser_take_response(http_response_parser_t* parser);

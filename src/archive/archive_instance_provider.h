@@ -33,6 +33,7 @@ extern "C" {
  * shell lookup, bounded source reads, and optional frame generation.
  */
 typedef struct archive_instance_frame_t {
+	bool borrows_data; /* Later frames in a contiguous run borrow the first frame's allocation. */
 	u8* data;
 	size_t size;
 	char media_type[32];
@@ -82,6 +83,12 @@ bool archive_instance_provider_get_frame(const archive_repository_t* repository,
 		const archive_instance_record_t* record, u32 one_based_frame,
 		const archive_frame_representation_t* representation,
 		archive_instance_frame_t* frame, char* error, size_t error_capacity);
+/* Returns the number of frames initialized in request order, or zero on failure.
+ * Keep the returned group together until all frames have been consumed. */
+i32 archive_instance_provider_get_frame_run(const archive_repository_t* repository,
+		const archive_instance_record_t* record, const u32* numbers, i32 count,
+		const archive_frame_representation_t* representation, archive_instance_frame_t* frames,
+		char* error, size_t error_capacity);
 void archive_instance_frame_destroy(archive_instance_frame_t* frame);
 
 #ifdef __cplusplus

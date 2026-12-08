@@ -33,12 +33,22 @@ typedef struct remote_request_options_t {
 	volatile i32* cancellation_generation;
 	i32 expected_generation;
 	http_response_error_t* out_error;
+	/* Optional binary body destination of max_response_body_size bytes. The
+	   caller owns the memory and consumes it only after validating the response. */
+	void* body_destination;
 } remote_request_options_t;
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
+
+static inline void remote_request_set_error(const remote_request_options_t* options,
+                                     http_response_error_t error) {
+	if (options && options->out_error) {
+		*options->out_error = error;
+	}
+}
 
 // prototypes
 void init_networking();

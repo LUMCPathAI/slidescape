@@ -9,6 +9,7 @@
 */
 
 #include "archive_http.h"
+#include "archive_s3.h"
 #include "archive_ingest.h"
 #include "archive_index.h"
 #include "archive_repository.h"
@@ -28,7 +29,7 @@ static void archive_print_usage(const char* executable) {
 		"  %s check REPOSITORY\n"
 		"  %s ingest REPOSITORY [--source PATH] [--reference | --zip-directory]\n"
 		"  %s list REPOSITORY [--base-url URL]\n"
-		"  %s serve REPOSITORY [--port PORT] [--max-requests COUNT]\n"
+		"  %s serve REPOSITORY [--s3-base URL] [--port PORT] [--max-requests COUNT]\n"
 		"    --zip-directory captures exactly the supplied directory tree as an owned ZIP.\n",
 		executable, executable, executable, executable, executable);
 }
@@ -172,7 +173,15 @@ int main(int argc, char** argv) {
 			u64 value = 0;
 			if (strcmp(argv[i], "--port") == 0 && archive_parse_unsigned(argv[i + 1], 65535, &value) && value > 0) {
 				port = (u16)value;
-			} else if (strcmp(argv[i], "--max-requests") == 0 &&
+			}
+			else if (strcmp(argv[i], "--s3-base") == 0) {
+				if (!archive_s3_configure(argv[i + 1])) {
+					fprintf(stderr, "Invalid S3 base URL, region, or credentials\n");
+					return 2;
+				}
+				repository.s3_reads = true;
+			}
+			else if (strcmp(argv[i], "--max-requests") == 0 &&
 			           archive_parse_unsigned(argv[i + 1], 1000000, &value)) {
 				max_requests = (size_t)value;
 			} else {
@@ -180,7 +189,9 @@ int main(int argc, char** argv) {
 				return 2;
 			}
 		}
-		return archive_http_serve(&repository, port, max_requests);
+		int status = archive_http_serve(&repository, port, max_requests);
+		archive_s3_shutdown();
+		return status;
 	}
 	archive_print_usage(argv[0]);
 	return 2;

@@ -560,17 +560,22 @@ static void archive_send_wado_response_admitted(archive_connection_t* client,
 	memset(frames, 0, ARCHIVE_MAX_FRAMES_PER_REQUEST * sizeof(*frames));
 	static const char boundary[] = "slidescape-frame-boundary";
 	size_t body_size = 0;
+	i32 loaded = 0;
 	for (i32 i = 0; i < frame_count; ++i) {
-		if (!archive_set_client_timeout(client)) {
-			archive_destroy_frames(frames, i);
-			return;
-		}
-		if (!archive_instance_provider_get_frame(repository, record, frame_numbers[i],
-				&selected, frames + i, error, sizeof(error))) {
-			fprintf(stderr, "archive frame retrieval failed: %s\n", error);
-			archive_destroy_frames(frames, i);
-			archive_send_json(client, 409, "Conflict", "{\"error\":\"frame_unavailable\"}\n");
-			return;
+		if (i == loaded) {
+			if (!archive_set_client_timeout(client)) {
+				archive_destroy_frames(frames, loaded);
+				return;
+			}
+			i32 run = archive_instance_provider_get_frame_run(repository, record, frame_numbers + i,
+				frame_count - i, &selected, frames + i, error, sizeof(error));
+			if (!run) {
+				fprintf(stderr, "archive frame retrieval failed: %s\n", error);
+				archive_destroy_frames(frames, loaded);
+				archive_send_json(client, 409, "Conflict", "{\"error\":\"frame_unavailable\"}\n");
+				return;
+			}
+			loaded += run;
 		}
 		char part_header[768];
 		memrw_t part_header_builder;
@@ -581,7 +586,7 @@ static void archive_send_wado_response_admitted(archive_connection_t* client,
 		if (frames[i].size > ARCHIVE_MAX_MULTIPART_RESPONSE_SIZE - body_size ||
 		    part_header_size > ARCHIVE_MAX_MULTIPART_RESPONSE_SIZE -
 		                               body_size - frames[i].size) {
-			archive_destroy_frames(frames, i + 1);
+			archive_destroy_frames(frames, loaded);
 			archive_send_json(client, 413, "Content Too Large",
 			                  "{\"error\":\"frame_response_too_large\"}\n");
 			return;

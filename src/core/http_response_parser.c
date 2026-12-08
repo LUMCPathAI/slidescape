@@ -32,6 +32,11 @@ static void commit_header(http_response_parser_t* context) {
 	    strcasecmp(context->header_name, "Content-Type") == 0) {
 		copy_cstring(context->response->content_type, context->header_value,
 		             sizeof(context->response->content_type));
+	} else if (!context->header_name_overflow && strcasecmp(context->header_name, "Content-Range") == 0) {
+		++context->response->content_range_count;
+		if (context->header_value_length < sizeof(context->response->content_range)) {
+			memcpy(context->response->content_range, context->header_value, context->header_value_length + 1);
+		}
 	}
 	context->header_name_length = 0;
 	context->header_value_length = 0;
@@ -58,7 +63,8 @@ static i32 on_header_value(http_parser* parser, const char* data, size_t size) {
 	if (!add_header_bytes(context, size)) return 1;
 	context->header_name[context->header_name_length] = '\0';
 	if (!context->header_name_overflow &&
-	    strcasecmp(context->header_name, "Content-Type") == 0) {
+	    (strcasecmp(context->header_name, "Content-Type") == 0 ||
+	     strcasecmp(context->header_name, "Content-Range") == 0)) {
 		size_t available = sizeof(context->header_value) - 1 - context->header_value_length;
 		if (size > available) {
 			context->error = HTTP_RESPONSE_ERROR_HEADER_TOO_LARGE;
@@ -79,7 +85,11 @@ static i32 on_body(http_parser* parser, const char* data, size_t size) {
 		context->error = HTTP_RESPONSE_ERROR_BODY_TOO_LARGE;
 		return 1;
 	}
-	memrw_push_back(&context->response->buffer, (void*)data, size);
+	if (context->body_destination) {
+		memcpy(context->body_destination + context->response->content_length, data, size);
+	} else {
+		memrw_push_back(&context->response->buffer, (void*)data, size);
+	}
 	context->response->content_length += size;
 	return 0;
 }
@@ -93,13 +103,22 @@ static i32 on_message_complete(http_parser* parser) {
 }
 
 bool http_response_parser_init(http_response_parser_t* context, size_t max_body_size) {
-	if (!context) return false;
+	return http_response_parser_init_into(context, max_body_size, NULL);
+}
+
+bool http_response_parser_init_into(http_response_parser_t* context, size_t max_body_size, void* destination) {
+	if (!context || (destination && !max_body_size)) {
+		return false;
+	}
 	memset(context, 0, sizeof(*context));
 	context->max_body_size = max_body_size ? max_body_size : HTTP_RESPONSE_DEFAULT_MAX_BODY_SIZE;
 	context->response = (http_response_t*)calloc(1, sizeof(*context->response));
 	if (!context->response) return false;
-	u64 initial_capacity = MIN((u64)MEGABYTES(1), (u64)context->max_body_size + 1);
-	context->response->buffer = memrw_create(MAX(initial_capacity, 1));
+	context->body_destination = destination;
+	if (!destination) {
+		u64 initial_capacity = MIN((u64)MEGABYTES(1), (u64)context->max_body_size + 1);
+		context->response->buffer = memrw_create(MAX(initial_capacity, 1));
+	}
 	http_parser_init(&context->parser, HTTP_RESPONSE);
 	context->parser.data = context;
 	return true;
@@ -141,7 +160,9 @@ http_response_t* http_response_parser_take_response(http_response_parser_t* cont
 	if (!context || !context->response || context->error != HTTP_RESPONSE_ERROR_NONE ||
 	    !context->message_complete) return NULL;
 	context->response->status_code = context->parser.status_code;
-	memrw_putc(0, &context->response->buffer);
+	if (!context->body_destination) {
+		memrw_putc(0, &context->response->buffer);
+	}
 	http_response_t* response = context->response;
 	context->response = NULL;
 	return response;

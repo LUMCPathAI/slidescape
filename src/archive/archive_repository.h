@@ -31,6 +31,7 @@ typedef enum archive_repository_status_t {
 
 typedef struct archive_repository_t {
 	char root[ARCHIVE_PATH_CAPACITY];
+	bool s3_reads;
 } archive_repository_t;
 
 archive_repository_status_t archive_repository_initialize(archive_repository_t* repository,

@@ -122,8 +122,8 @@ bool app_write_slide_score_api_key(const char* api_key) {
 	return false;
 }
 
-bool app_load_input(app_state_t* app_state, const char* input, u32 filetype_hint) {
-	if (filetype_hint == 0 && ssi_uri_is_supported(input)) {
+static bool load_input(app_state_t* app_state, const char* input, u32 filetype_hint, bool replay) {
+	if (!replay && filetype_hint == 0 && ssi_uri_is_supported(input)) {
 		if (ssi_try_open_uri(app_state, input)) return true;
 		ssi_failure_kind_t failure_kind = ssi_get_last_failure_kind();
 		if (!app_state->headless &&
@@ -137,20 +137,25 @@ bool app_load_input(app_state_t* app_state, const char* input, u32 filetype_hint
 	if (filetype_hint == 0 && (strncmp(input, "https://", 8) == 0 ||
 	                           strncmp(input, "http://", 7) == 0) &&
 	    strstr(input, "/studies/") && strstr(input, "/series/")) {
+		/* The replay file supplies the destination. Keep ambient credentials
+		   and interactive provider flows on user-initiated opens. */
+		if (replay) {
+			return dicomweb_open_series(app_state, input, NULL, NULL);
+		}
 		const char* username = app_state->command.dicomweb_username;
 		const char* password = app_state->command.dicomweb_password;
 		if (!username) username = getenv("SLIDESCAPE_DICOMWEB_USERNAME");
 		if (!password) password = getenv("SLIDESCAPE_DICOMWEB_PASSWORD");
 		return dicomweb_open_series(app_state, input, username, password);
 	}
-	if (filetype_hint == 0 && (strncmp(input, "https://", 8) == 0 ||
+	if (!replay && filetype_hint == 0 && (strncmp(input, "https://", 8) == 0 ||
 	                           strncmp(input, "http://", 7) == 0) &&
 	    strstr(input, "/dicom-web")) {
 		copy_cstring(remote_uri, input, sizeof(remote_uri));
 		show_open_uri_window = true;
 		return true;
 	}
-	if (filetype_hint == 0 && slide_score_uri_is_supported(input)) {
+	if (!replay && filetype_hint == 0 && slide_score_uri_is_supported(input)) {
 		char api_key[4096];
 		app_read_slide_score_api_key(api_key, sizeof(api_key));
 		return slide_score_try_open_uri(app_state, input, api_key);
@@ -161,4 +166,14 @@ bool app_load_input(app_state_t* app_state, const char* input, u32 filetype_hint
 		return load_generic_file(app_state, local_path, filetype_hint);
 	}
 	return load_generic_file(app_state, input, filetype_hint);
+}
+
+bool app_load_input(app_state_t* app_state, const char* input, u32 filetype_hint) {
+	return load_input(app_state, input, filetype_hint, false);
+}
+
+bool app_load_replay_input(app_state_t* app_state, const char* input) {
+	// TODO: evaluate if we really need this added complexity just to accommodate replays.
+	// Maybe replays should be an optional 'developer-only' feature?
+	return load_input(app_state, input, 0, true);
 }
