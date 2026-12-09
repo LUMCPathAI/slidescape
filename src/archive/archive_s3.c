@@ -138,57 +138,184 @@ static bool signed_headers(const char* path, const char* range, char* headers, s
 	return ok;
 }
 
-static source_read_result_t archive_s3_read(void* context, u64 offset, void* dest, size_t size) {
-	archive_s3_blob_t* object = context;
+struct archive_s3_request_t {
+	tls_connection_t* connection;
+	http_response_parser_t parser;
+	i64 started;
+	char request[4096];
+	char expected_range[96];
+	size_t written;
+	size_t length;
+	size_t size;
+	void* dest;
+	bool reused;
+	bool connected;
+	bool reusable;
+};
+
+int archive_s3_remaining_ms(const archive_s3_request_t* request) {
+	int elapsed = (int)(get_seconds_elapsed(request->started, get_clock()) * 1000);
+	return MAX(0, 10000 - elapsed);
+}
+
+bool archive_s3_expired(const archive_s3_request_t* request) {
+	return archive_s3_remaining_ms(request) == 0;
+}
+
+int archive_s3_fd(const archive_s3_request_t* request) {
+	return remote_stream_fd(request->connection);
+}
+
+void archive_s3_destroy(archive_s3_request_t* request) {
+	if (!request) {
+		return;
+	}
+	if (request->reusable) {
+		platform_mutex_lock(&pool_mutex);
+		if (idle_count < COUNT(idle)) {
+			idle[idle_count++] = request->connection;
+			request->connection = NULL;
+		}
+		platform_mutex_unlock(&pool_mutex);
+	}
+	remote_connection_close_and_free(request->connection);
+	http_response_parser_destroy(&request->parser);
+	free(request);
+}
+
+bool archive_s3_reconnect(archive_s3_request_t* request) {
+	http_response_parser_destroy(&request->parser);
+	remote_connection_close_and_free(request->connection);
+	request->connection = remote_stream_prepare(endpoint.site, endpoint.port, use_tls);
+	request->connected = false;
+	request->reused = false;
+	request->written = 0;
+	return request->connection && http_response_parser_init_into(&request->parser, request->size, request->dest);
+}
+
+static source_read_result_t archive_s3_read(void* context, u64 offset, void* dest, size_t size);
+
+archive_s3_request_t* archive_s3_prepare(const source_blob_t* blob, u64 offset, void* dest, size_t size) {
+	if (blob->read != archive_s3_read || !size || offset > blob->size || size > blob->size - offset) {
+		return NULL;
+	}
+	archive_s3_blob_t* object = blob->context;
 	char range[64];
 	snprintf(range, sizeof(range), "%" PRIu64 "-%" PRIu64, (uint64_t)offset, (uint64_t)(offset + size - 1));
 	char headers[768];
 	if (!signed_headers(object->path, range, headers, sizeof(headers))) {
-		return SOURCE_READ_IO_ERROR;
+		return NULL;
 	}
+	archive_s3_request_t* request = calloc(1, sizeof(*request));
+	if (!request) {
+		return NULL;
+	}
+	request->started = get_clock();
+	request->dest = dest;
+	request->size = size;
+	snprintf(request->expected_range, sizeof(request->expected_range), "bytes %s/%" PRIu64, range, (uint64_t)object->size);
+	int length = remote_build_http_request_headers(request->request, sizeof(request->request), REMOTE_HTTP_GET,
+			endpoint.host_header, object->path, "*/*", NULL, 0, headers, false);
+	if (length <= 0) {
+		archive_s3_destroy(request);
+		return NULL;
+	}
+	request->length = (size_t)length;
 	platform_mutex_lock(&pool_mutex);
-	tls_connection_t* connection = idle_count ? idle[--idle_count] : NULL;
+	if (idle_count) {
+		request->connection = idle[--idle_count];
+	}
 	platform_mutex_unlock(&pool_mutex);
-	bool reused = connection != NULL;
-	http_response_error_t error = HTTP_RESPONSE_ERROR_NONE;
-	remote_request_options_t options = {.max_response_body_size = size, .total_timeout_seconds = 10, .out_error = &error, .body_destination = dest};
-	http_response_t* response = NULL;
-	for (;;) {
-		if (!connection) {
-			connection = remote_connection_open_http(endpoint.site, atoi(endpoint.port), use_tls);
-			if (!connection) {
-				return SOURCE_READ_IO_ERROR;
-			}
+	request->reused = request->connection != NULL;
+	request->connected = request->reused;
+	bool ready = request->reused ? http_response_parser_init_into(&request->parser, size, dest)
+	                             : archive_s3_reconnect(request);
+	if (!ready) {
+		archive_s3_destroy(request);
+		return NULL;
+	}
+	return request;
+}
+
+archive_s3_status_t archive_s3_step(archive_s3_request_t* request) {
+	if (archive_s3_expired(request)) {
+		return ARCHIVE_S3_FAILED;
+	}
+	remote_io_status_t status = REMOTE_IO_READY;
+	if (!request->connected) {
+		status = remote_stream_connect(request->connection);
+		request->connected = status == REMOTE_IO_READY;
+	}
+	/* Bound work per dispatch. TLS may already have plaintext buffered, so
+	 * resume immediately at the slice boundary without waiting for another edge. */
+	u8 buffer[KILOBYTES(16)];
+	for (int i = 0; status == REMOTE_IO_READY && i < 16; ++i) {
+		bool writing = request->written < request->length;
+		size_t count = 0;
+		if (writing) {
+			status = remote_stream_io(request->connection, true, request->request + request->written,
+					request->length - request->written, &count);
+		} else {
+			status = remote_stream_io(request->connection, false, buffer, sizeof(buffer), &count);
 		}
-		response = remote_connection_request_with_headers_and_options(connection, endpoint.host_header,
-			object->path, "*/*", headers, false, &options);
-		if (response) {
+		if (status != REMOTE_IO_READY) {
 			break;
 		}
-		remote_connection_close_and_free(connection);
-		connection = NULL;
-		/* A server may have closed an idle connection. Retry the idempotent GET once. */
-		if (!reused || (error != HTTP_RESPONSE_ERROR_TRUNCATED && error != HTTP_RESPONSE_ERROR_NETWORK_READ &&
-		                error != HTTP_RESPONSE_ERROR_NETWORK_WRITE)) {
-			return SOURCE_READ_IO_ERROR;
+		if (writing && count) {
+			request->written += count;
+			continue;
 		}
-		reused = false;
-	}
-	char expected[96];
-	snprintf(expected, sizeof(expected), "bytes %s/%" PRIu64, range, (uint64_t)object->size);
-	bool ok = response->status_code == 206 && response->content_length == size &&
-		response->content_range_count == 1 && strcmp(response->content_range, expected) == 0;
-	if (ok && response->connection_reusable) {
-		platform_mutex_lock(&pool_mutex);
-		if (idle_count < COUNT(idle)) {
-			idle[idle_count++] = connection;
-			connection = NULL;
+		if (!count) {
+			http_response_parser_finish(&request->parser);
+			if (!request->parser.message_complete) {
+				return request->reused ? ARCHIVE_S3_RECONNECT : ARCHIVE_S3_FAILED;
+			}
+		} else if (!http_response_parser_execute(&request->parser, buffer, count)) {
+			return ARCHIVE_S3_FAILED;
 		}
-		platform_mutex_unlock(&pool_mutex);
+		if (request->parser.message_complete) {
+			http_response_t* response = http_response_parser_take_response(&request->parser);
+			bool ok = response && response->status_code == 206 && response->content_length == request->size &&
+					response->content_range_count == 1 && strcmp(response->content_range, request->expected_range) == 0;
+			request->reusable = ok && count && response->connection_reusable;
+			if (response) {
+				http_response_destroy(response);
+			}
+			return ok ? ARCHIVE_S3_DONE : ARCHIVE_S3_FAILED;
+		}
 	}
-	http_response_destroy(response);
-	remote_connection_close_and_free(connection);
-	return ok ? SOURCE_READ_OK : SOURCE_READ_IO_ERROR;
+	switch (status) {
+		case REMOTE_IO_READ: return ARCHIVE_S3_WAIT_READ;
+		case REMOTE_IO_WRITE: return ARCHIVE_S3_WAIT_WRITE;
+		case REMOTE_IO_RETRY:
+		case REMOTE_IO_READY: return ARCHIVE_S3_AGAIN;
+		default: return request->reused ? ARCHIVE_S3_RECONNECT : ARCHIVE_S3_FAILED;
+	}
+}
+
+/* Generated representations and synchronous blob callers drive the same GET. */
+static source_read_result_t archive_s3_read(void* context, u64 offset, void* dest, size_t size) {
+	archive_s3_blob_t* object = context;
+	source_blob_t blob = {object->size, object, archive_s3_read, NULL};
+	archive_s3_request_t* request = archive_s3_prepare(&blob, offset, dest, size);
+	if (!request) {
+		return SOURCE_READ_IO_ERROR;
+	}
+	archive_s3_status_t status;
+	do {
+		status = archive_s3_step(request);
+		if (status == ARCHIVE_S3_WAIT_READ || status == ARCHIVE_S3_WAIT_WRITE) {
+			remote_io_status_t interest = status == ARCHIVE_S3_WAIT_READ ? REMOTE_IO_READ : REMOTE_IO_WRITE;
+			int remaining = archive_s3_remaining_ms(request);
+			if (!remaining || !remote_stream_wait(request->connection, interest, (u32)remaining)) {
+				break;
+			}
+		} else if (status == ARCHIVE_S3_RECONNECT && !archive_s3_reconnect(request)) {
+			break;
+		}
+	} while (status != ARCHIVE_S3_DONE && status != ARCHIVE_S3_FAILED);
+	archive_s3_destroy(request);
+	return status == ARCHIVE_S3_DONE ? SOURCE_READ_OK : SOURCE_READ_IO_ERROR;
 }
 
 void archive_s3_shutdown(void) {

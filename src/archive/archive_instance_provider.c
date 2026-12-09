@@ -269,6 +269,10 @@ bool archive_instance_provider_initialize(i32 worker_count) {
 	 */
 	if (!dicom_init()) return false;
 	if (!global_thread_pool.initialized) {
+		if (!worker_count) {
+			init_global_system_info(false);
+			worker_count = MAX(1, global_system_info.suggested_total_thread_count - 1);
+		}
 		init_thread_pool_with_worker_count(&global_thread_pool, ARCHIVE_PROVIDER_WORK_QUEUE_CAPACITY,
 		                                   true, false, NULL, worker_count);
 		archive_provider_owns_global_thread_pool = true;
@@ -1812,17 +1816,64 @@ bool archive_instance_provider_get_frame(const archive_repository_t* repository,
 	return false;
 }
 
+struct archive_frame_read_t {
+	archive_provider_cache_entry_t* entry;
+	archive_s3_request_t* request;
+	u8* buffer;
+	archive_shell_payload_range_t ranges[8];
+	i32 count;
+};
+
+archive_s3_request_t* archive_frame_read_request(archive_frame_read_t* read) {
+	return read->request;
+}
+
+void archive_frame_read_cancel(archive_frame_read_t* read) {
+	if (read) {
+		archive_s3_destroy(read->request);
+		archive_provider_cache_release(read->entry);
+		free(read->buffer);
+		free(read);
+	}
+}
+
+i32 archive_frame_read_finish(archive_frame_read_t* read, archive_instance_frame_t* frames) {
+	const archive_shell_instance_t* instance = &read->entry->instance;
+	const char* media = archive_frame_media_type_for_transfer_syntax(instance->transfer_syntax_uid);
+	size_t at = 0;
+	i32 count = read->count;
+	for (i32 i = 0; i < count; ++i) {
+		frames[i].data = read->buffer + at;
+		frames[i].borrows_data = i > 0;
+		frames[i].size = archive_provider_unpack_frame(instance, frames[i].data, read->ranges[i].size);
+		if (!frames[i].size) {
+			memset(frames, 0, (i + 1) * sizeof(*frames));
+			archive_frame_read_cancel(read);
+			return 0;
+		}
+		snprintf(frames[i].media_type, sizeof(frames[i].media_type), "%s", media);
+		snprintf(frames[i].transfer_syntax_uid, sizeof(frames[i].transfer_syntax_uid), "%s", instance->transfer_syntax_uid);
+		at += read->ranges[i].size;
+	}
+	read->buffer = NULL;
+	archive_frame_read_cancel(read);
+	return count;
+}
+
 /* Read an ascending contiguous prefix in one operation. The HTTP handler keeps
  * the complete group alive through the multipart write. Never fetch gaps, and
  * bound each group so a large request still checks its deadline between reads. */
 i32 archive_instance_provider_get_frame_run(const archive_repository_t* repository,
 		const archive_instance_record_t* record, const u32* numbers, i32 count,
-		const archive_frame_representation_t* representation, archive_instance_frame_t* frames,
+		const archive_frame_representation_t* representation, archive_instance_frame_t* frames, archive_frame_read_t** pending,
 		char* error, size_t error_capacity) {
+	if (pending) {
+		*pending = NULL;
+	}
 	if (count < 1) {
 		return 0;
 	}
-	if (count == 1 || representation->source != ARCHIVE_FRAME_REPRESENTATION_STORED) {
+	if (representation->source != ARCHIVE_FRAME_REPRESENTATION_STORED) {
 		return archive_instance_provider_get_frame(repository, record, numbers[0], representation,
 			frames, error, error_capacity) ? 1 : 0;
 	}
@@ -1830,46 +1881,48 @@ i32 archive_instance_provider_get_frame_run(const archive_repository_t* reposito
 	if (!entry) {
 		return 0;
 	}
-	archive_shell_payload_range_t ranges[8];
+	archive_frame_read_t* read = calloc(1, sizeof(*read));
+	if (!read) {
+		archive_provider_cache_release(entry);
+		return 0;
+	}
+	read->entry = entry;
 	size_t total = 0;
 	i32 run = 0;
 	const char* media = archive_frame_media_type_for_transfer_syntax(entry->instance.transfer_syntax_uid);
 	if (media && strcmp(media, representation->media_type) == 0 &&
 	    strcmp(entry->instance.transfer_syntax_uid, representation->transfer_syntax_uid) == 0) {
-		while (run < count && run < COUNT(ranges)) {
-			archive_shell_payload_range_t* next = ranges + run;
+		while (run < count && run < COUNT(read->ranges)) {
+			archive_shell_payload_range_t* next = read->ranges + run;
 			if (!archive_provider_frame_range(entry, numbers[run] - 1, next)) {
 				break;
 			}
-			if (run && (next->offset < ranges[0].offset || next->offset - ranges[0].offset != total ||
-			            total + next->size > MEGABYTES(1))) {
+			if (run && (next->offset < read->ranges[0].offset || next->offset - read->ranges[0].offset != total ||
+			            next->size > MEGABYTES(1) || total > MEGABYTES(1) - next->size)) {
 				break;
 			}
 			total += next->size;
 			++run;
 		}
 	}
-	u8* buffer = run ? malloc(total) : NULL;
-	bool ok = buffer && archive_provider_read_payload(entry, ranges[0].offset, buffer, total);
-	size_t at = 0;
-	for (i32 i = 0; ok && i < run; ++i) {
-		frames[i].data = buffer + at;
-		frames[i].borrows_data = i > 0;
-		frames[i].size = archive_provider_unpack_frame(&entry->instance, buffer + at, ranges[i].size);
-		ok = frames[i].size > 0;
-		snprintf(frames[i].media_type, sizeof(frames[i].media_type), "%s", media);
-		snprintf(frames[i].transfer_syntax_uid, sizeof(frames[i].transfer_syntax_uid), "%s",
-		         entry->instance.transfer_syntax_uid);
-		at += ranges[i].size;
+	read->count = run;
+	read->buffer = run ? malloc(total) : NULL;
+	if (read->buffer) {
+		u64 offset = read->ranges[0].offset;
+		if (pending && repository->s3_reads && !record->external_path[0]) {
+			source_blob_t* blob = entry->shared_shell->blob_path[0] ? &entry->shared_shell->blob : &entry->source_blob;
+			read->request = archive_s3_prepare(blob, offset, read->buffer, total);
+			if (read->request) {
+				*pending = read;
+				return 0;
+			}
+		} else if (archive_provider_read_payload(entry, offset, read->buffer, total)) {
+			return archive_frame_read_finish(read, frames);
+		}
 	}
-	archive_provider_cache_release(entry);
-	if (!ok) {
-		free(buffer);
-		memset(frames, 0, run * sizeof(*frames));
-		archive_provider_set_error(error, error_capacity, "stored frame range unavailable");
-		return 0;
-	}
-	return run;
+	archive_frame_read_cancel(read);
+	archive_provider_set_error(error, error_capacity, "stored frame range unavailable");
+	return 0;
 }
 
 void archive_instance_frame_destroy(archive_instance_frame_t* frame) {

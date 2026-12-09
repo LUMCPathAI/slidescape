@@ -177,13 +177,21 @@ across admitted WADO responses. Multipart sending does not duplicate frame buffe
 These are resource-specific bounds, not a total process RSS ceiling: decoder working
 memory, the eager index, parser/repair allocations, and worker arenas also consume RAM.
 
-The blocking loopback server has a 64-entry worker queue, 5-second socket idle timeout,
-and 30-second absolute I/O deadline measured from accept (including queue time).
-Deadlines are checked between frame operations; they do not interrupt an in-progress
-filesystem read, decoder, or shell regeneration. `/health` includes shell and expanded
-directory byte accounting. Graceful shutdown, cancellation, deployment configuration,
-and production request metrics remain future work. `check` validates layout/schema;
-it is not a deep integrity or retrievability scan.
+The loopback listener uses socket readiness for incoming headers, outgoing responses
+and stored-frame S3 range reads. It admits up to 128 client connections, each with
+at most one active request and one outstanding range GET. A 64-entry queue handles
+shell lookup, range planning, DNS and trust-root loading, local file reads, and frame
+generation. A worker hands off an owned request and wakes the listener. Pooled S3
+connections are reused only after validation of the complete range response.
+Generated representations still perform their source reads on the worker.
+
+Pending WADO responses retain their byte reservation until delivery or disconnect.
+Each writable client gets a 256 KiB slice per pass. The request deadline is 30 s
+from the first readable request byte including worker queue time. Idle client sockets
+and stalled writes expire after 5 s. Each S3 GET has a 10 s deadline including its
+retry on a stale pooled connection. File reads, DNS resolution and frame generation
+are checked between operations. `/health` reports current WADO response reservations
+as `responseBytesReserved` alongside shell and directory cache accounting.
 
 For verification, build `slidescape_archive` and `slidescape_tests`, then run CTest.
 When Python 3 is available, CTest also runs `tests/test_archive_integration.py`, which

@@ -10,6 +10,9 @@
 
 // NOTE: we need to guarantee Winsock 2 is included 
 #if defined(_WIN32)
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -18,6 +21,8 @@
 #endif
 
 #include "archive_http.h"
+#include "archive_s3.h"
+#include "intrinsics.h"
 #include "dicomweb.h"
 
 #include "common.h"
@@ -42,6 +47,8 @@ typedef SOCKET archive_socket_t;
 #define archive_socket_close closesocket
 #else
 #include <arpa/inet.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
@@ -58,26 +65,64 @@ typedef int archive_socket_t;
 
 #define ARCHIVE_REQUEST_DEADLINE_MS 30000
 #define ARCHIVE_SOCKET_IDLE_TIMEOUT_MS 5000
-#define ARCHIVE_MAX_IDLE_CONNECTIONS 32
 #define ARCHIVE_MAX_REQUESTS_PER_CONNECTION 256
-#define ARCHIVE_LISTENER_POLL_MS 5
 #define ARCHIVE_RESPONSE_MEMORY_BUDGET MEGABYTES(512)
 
-/* Opt-in stage timings, with no request URLs or patient metadata in the log. */
-static bool archive_profile_requests;
-static THREAD_LOCAL double archive_profile_send_ms;
-static THREAD_LOCAL double archive_profile_read_ms;
-static THREAD_LOCAL const char* archive_profile_route;
+#define ARCHIVE_MAX_CONNECTIONS 128
+#define ARCHIVE_WRITE_SLICE KILOBYTES(256)
+
+typedef struct archive_output_t {
+	struct archive_output_t* next;
+	const u8* data;
+	size_t size;
+	void* allocation;
+} archive_output_t;
+
+typedef struct archive_frame_job_t {
+	archive_route_match_t route;
+	const archive_repository_t* repository;
+	const archive_instance_record_t* record;
+	archive_frame_representation_t selected;
+	u32 numbers[ARCHIVE_MAX_FRAMES_PER_REQUEST];
+	archive_instance_frame_t frames[ARCHIVE_MAX_FRAMES_PER_REQUEST];
+	i32 count;
+	i32 loaded;
+	archive_frame_read_t* pending;
+	archive_s3_status_t status;
+} archive_frame_job_t;
+
+typedef enum archive_phase_t {
+	ARCHIVE_IDLE,
+	ARCHIVE_HEADERS,
+	ARCHIVE_WORKER,
+	ARCHIVE_STORAGE,
+	ARCHIVE_WRITING,
+	ARCHIVE_CLOSED
+} archive_phase_t;
 
 typedef struct archive_connection_t {
 	archive_socket_t socket;
+	/* The worker owns all request state in ARCHIVE_WORKER and publishes its
+	 * next phase with release ordering before waking the listener. */
+	volatile i32 phase;
 	i64 accepted_at;
-	i64 idle_since;
+	i64 last_progress;
 	i32 request_count;
 	bool keep_alive;
-	bool sent_headers;
+	bool input_waiting;
 	bool send_failed;
-	size_t body_remaining;
+	char* headers;
+	size_t header_bytes;
+	archive_output_t* first;
+	archive_output_t* last;
+	size_t output_offset;
+	size_t reservation;
+	archive_frame_job_t* job;
+	const char* route_name;
+	double queue_ms;
+	double receive_ms;
+	i64 queued_at;
+	i64 output_ready;
 } archive_connection_t;
 
 typedef struct archive_client_task_t {
@@ -86,11 +131,10 @@ typedef struct archive_client_task_t {
 	const archive_index_t* index;
 } archive_client_task_t;
 
-/* Workers hand completed connections back to the listener. Only the listener
- * waits for the next request, so idle clients do not occupy its worker pool. */
-static platform_mutex_t archive_returned_mutex = PLATFORM_MUTEX_INITIALIZER;
-static archive_connection_t* archive_returned[ARCHIVE_MAX_IDLE_CONNECTIONS];
-static i32 archive_returned_count;
+static bool archive_profile_requests;
+static platform_mutex_t archive_response_budget_mutex = PLATFORM_MUTEX_INITIALIZER;
+static size_t archive_response_bytes_reserved;
+static archive_socket_t archive_wake_sender = ARCHIVE_INVALID_SOCKET;
 
 static void archive_memrw_init_fixed(memrw_t* buffer, void* data, size_t capacity) {
 	*buffer = (memrw_t){0};
@@ -125,6 +169,8 @@ static void archive_socket_shutdown(void) {
 #endif
 }
 
+static bool archive_nonblocking(archive_socket_t fd);
+
 static archive_socket_t archive_create_loopback_listener(i32 family, u16 port) {
 	archive_socket_t server = socket(family, SOCK_STREAM, IPPROTO_TCP);
 	if (server == ARCHIVE_INVALID_SOCKET) return ARCHIVE_INVALID_SOCKET;
@@ -148,90 +194,69 @@ static archive_socket_t archive_create_loopback_listener(i32 family, u16 port) {
 		address.sin_port = htons(port);
 		result = bind(server, (struct sockaddr*)&address, sizeof(address));
 	}
-	if (result != 0 || listen(server, 16) != 0) {
+	if (result != 0 || listen(server, 16) != 0 || !archive_nonblocking(server)) {
 		archive_socket_close(server);
 		return ARCHIVE_INVALID_SOCKET;
 	}
 	return server;
 }
 
-static void archive_close_connection(archive_connection_t* connection) {
-	if (!connection) return;
-	archive_socket_close(connection->socket);
-	free(connection);
-}
-
-static void archive_add_idle_connection(archive_connection_t** idle, i32* count,
-		archive_connection_t* connection) {
-#if !defined(_WIN32)
-	if (connection->socket >= FD_SETSIZE) {
-		archive_close_connection(connection);
-		return;
+/* Each segment either owns its payload or borrows a frame pinned by the job.
+ * The listener releases the entire response on completion or cancellation. */
+static bool archive_append_output(archive_connection_t* connection, const void* data, size_t size, void* allocation) {
+	archive_output_t* part = malloc(sizeof(*part));
+	if (!part) {
+		free(allocation);
+		connection->send_failed = true;
+		return false;
 	}
-#endif
-	if (*count >= ARCHIVE_MAX_IDLE_CONNECTIONS) {
-		archive_close_connection(connection);
-		return;
+	*part = (archive_output_t){.data = data, .size = size, .allocation = allocation};
+	if (connection->last) {
+		connection->last->next = part;
+	} else {
+		connection->first = part;
 	}
-	idle[(*count)++] = connection;
-}
-
-static void archive_collect_returned_connections(archive_connection_t** idle, i32* idle_count) {
-	archive_connection_t* returned[ARCHIVE_MAX_IDLE_CONNECTIONS];
-	platform_mutex_lock(&archive_returned_mutex);
-	i32 count = archive_returned_count;
-	memcpy(returned, archive_returned, count * sizeof(*returned));
-	archive_returned_count = 0;
-	platform_mutex_unlock(&archive_returned_mutex);
-	for (i32 i = 0; i < count; ++i)
-		archive_add_idle_connection(idle, idle_count, returned[i]);
-}
-
-/* Apply the remaining absolute deadline to every blocking operation. A client
- * making tiny periodic progress cannot occupy a worker indefinitely. Queue time
- * counts too, since accepted_at is recorded by the listener. */
-static bool archive_set_client_timeout(const archive_connection_t* connection) {
-	i32 remaining_ms = ARCHIVE_REQUEST_DEADLINE_MS -
-		(i32)(get_seconds_elapsed(connection->accepted_at, get_clock()) * 1000.0f);
-	if (remaining_ms <= 0) return false;
-	i32 timeout_ms = MIN(remaining_ms, ARCHIVE_SOCKET_IDLE_TIMEOUT_MS);
-#if defined(_WIN32)
-	DWORD timeout = (DWORD)timeout_ms;
-#else
-	struct timeval timeout = {timeout_ms / 1000, (timeout_ms % 1000) * 1000};
-#endif
-	return setsockopt(connection->socket, SOL_SOCKET, SO_RCVTIMEO,
-		(const char*)&timeout, sizeof(timeout)) == 0 &&
-		setsockopt(connection->socket, SOL_SOCKET, SO_SNDTIMEO,
-		(const char*)&timeout, sizeof(timeout)) == 0;
-}
-
-static bool archive_send_all_impl(archive_connection_t* socket, const char* data, size_t size) {
-	while (size > 0) {
-		if (!archive_set_client_timeout(socket)) return false;
-#if defined(_WIN32)
-		i32 sent = send(socket->socket, data, size > INT32_MAX ? INT32_MAX : (i32)size, 0);
-#else
-		ssize_t sent = send(socket->socket, data, size, 0);
-#endif
-		if (sent <= 0) return false;
-		data += sent;
-		size -= (size_t)sent;
-	}
+	connection->last = part;
 	return true;
 }
 
-static bool archive_send_all(archive_connection_t* socket, const char* data, size_t size) {
-	i64 start = archive_profile_requests ? get_clock() : 0;
-	bool success = archive_send_all_impl(socket, data, size);
-	if (archive_profile_requests)
-		archive_profile_send_ms += get_seconds_elapsed(start, get_clock()) * 1000.0;
-	if (!success || (socket->sent_headers && size > socket->body_remaining)) {
-		socket->send_failed = true;
-	} else if (socket->sent_headers) {
-		socket->body_remaining -= size;
+static bool archive_copy_output(archive_connection_t* connection, const void* data, size_t size) {
+	if (!size) {
+		return true;
 	}
-	return success;
+	void* copy = malloc(size);
+	if (!copy) {
+		connection->send_failed = true;
+		return false;
+	}
+	memcpy(copy, data, size);
+	return archive_append_output(connection, copy, size, copy);
+}
+
+static void archive_release_response(archive_connection_t* connection) {
+	while (connection->first) {
+		archive_output_t* part = connection->first;
+		connection->first = part->next;
+		free(part->allocation);
+		free(part);
+	}
+	connection->last = NULL;
+	connection->output_offset = 0;
+	if (connection->job) {
+		archive_frame_job_t* job = connection->job;
+		archive_frame_read_cancel(job->pending);
+		for (i32 i = 0; i < job->loaded; ++i) {
+			archive_instance_frame_destroy(job->frames + i);
+		}
+		free(job);
+		connection->job = NULL;
+	}
+	if (connection->reservation) {
+		platform_mutex_lock(&archive_response_budget_mutex);
+		archive_response_bytes_reserved -= connection->reservation;
+		platform_mutex_unlock(&archive_response_budget_mutex);
+		connection->reservation = 0;
+	}
 }
 
 static bool archive_send_headers(archive_connection_t* socket, i32 status, const char* reason,
@@ -250,62 +275,21 @@ static bool archive_send_headers(archive_connection_t* socket, i32 status, const
 	memrw_write_literal("\r\nCache-Control: no-store\r\nConnection: ", &builder);
 	if (socket->keep_alive) memrw_write_literal("keep-alive\r\n\r\n", &builder);
 	else memrw_write_literal("close\r\n\r\n", &builder);
-	socket->sent_headers = false;
-	if (!archive_send_all(socket, header, builder.used_size)) return false;
-	socket->sent_headers = true;
-	socket->body_remaining = body_size;
-	return true;
+	return archive_copy_output(socket, header, builder.used_size);
 }
 
-static bool archive_send_body(archive_connection_t* socket, i32 status, const char* reason,
-		const char* content_type, const char* body, size_t body_size) {
-	return archive_send_headers(socket, status, reason, content_type, body_size) &&
-		archive_send_all(socket, body, body_size);
+static void archive_send_owned_body(archive_connection_t* client, const char* type, void* body, size_t size) {
+	if (archive_send_headers(client, 200, "OK", type, size)) {
+		archive_append_output(client, body, size, body);
+	} else {
+		free(body);
+	}
 }
 
 static bool archive_send_json(archive_connection_t* socket, i32 status, const char* reason,
 		const char* json) {
-	return archive_send_body(socket, status, reason, "application/json", json, strlen(json));
-}
-
-static bool archive_read_request_headers_impl(archive_connection_t* socket, char* request, size_t capacity) {
-	size_t used = 0;
-	while (used + 1 < capacity) {
-		if (!archive_set_client_timeout(socket)) return false;
-#if defined(_WIN32)
-		int available = recv(socket->socket, request + used, (int)(capacity - used - 1), MSG_PEEK);
-#else
-		ssize_t available = recv(socket->socket, request + used, capacity - used - 1, MSG_PEEK);
-#endif
-		if (available <= 0) return false;
-		request[used + (size_t)available] = '\0';
-		char* end = strstr(request, "\r\n\r\n");
-		size_t count = end ? (size_t)(end + 4 - request) - used : (size_t)available;
-		size_t consumed = 0;
-		while (consumed < count) {
-			if (!archive_set_client_timeout(socket)) return false;
-#if defined(_WIN32)
-			int received = recv(socket->socket, request + used + consumed, (int)(count - consumed), 0);
-#else
-			ssize_t received = recv(socket->socket, request + used + consumed, count - consumed, 0);
-#endif
-			if (received <= 0) return false;
-			consumed += (size_t)received;
-		}
-		used += count;
-		request[used] = '\0';
-		if (end) return true;
-	}
-	return false;
-}
-
-
-static bool archive_read_request_headers(archive_connection_t* socket, char* request, size_t capacity) {
-	if (!archive_profile_requests) return archive_read_request_headers_impl(socket, request, capacity);
-	i64 start = get_clock();
-	bool success = archive_read_request_headers_impl(socket, request, capacity);
-	archive_profile_read_ms += get_seconds_elapsed(start, get_clock()) * 1000.0;
-	return success;
+	size_t size = strlen(json);
+	return archive_send_headers(socket, status, reason, "application/json", size) && archive_copy_output(socket, json, size);
 }
 
 static void archive_send_qido_response(archive_connection_t* client, const archive_index_t* index,
@@ -337,7 +321,8 @@ static void archive_send_qido_response(archive_connection_t* client, const archi
 	} else if (!written) {
 		archive_send_json(client, 500, "Internal Server Error", "{\"error\":\"qido_response_failed\"}\n");
 	} else {
-		archive_send_body(client, 200, "OK", "application/dicom+json", body, body_size);
+		archive_send_owned_body(client, "application/dicom+json", body, body_size);
+		return;
 	}
 	free(body);
 }
@@ -405,10 +390,6 @@ static bool archive_wants_compact_metadata(const char* headers) {
 	return value[0] == '\r' && value[1] == '\n';
 }
 
-static void archive_destroy_frames(archive_instance_frame_t* frames, i32 count) {
-	for (i32 i = 0; i < count; ++i) archive_instance_frame_destroy(frames + i);
-}
-
 static void archive_write_frame_part_header(memrw_t* builder, bool include_separator,
 		const char* boundary, const archive_instance_frame_t* frame,
 		const archive_route_match_t* route, u32 frame_number) {
@@ -430,12 +411,9 @@ static void archive_write_frame_part_header(memrw_t* builder, bool include_separ
 	memrw_write_literal("\r\n\r\n", builder);
 }
 
-static platform_mutex_t archive_response_budget_mutex = PLATFORM_MUTEX_INITIALIZER;
-static size_t archive_response_bytes_reserved;
-
 static void archive_send_wado_response_admitted(archive_connection_t* client,
 		const archive_repository_t* repository, const archive_index_t* index,
-		const archive_route_match_t* route, const char* request_headers, size_t* reservation) {
+		const archive_route_match_t* route, const char* request_headers) {
 	char error[512] = {0};
 	if (route->kind == ARCHIVE_ROUTE_WADO_SERIES_METADATA) {
 		const archive_instance_record_t* records = NULL;
@@ -457,9 +435,7 @@ static void archive_send_wado_response_admitted(archive_connection_t* client,
 			                  "{\"error\":\"representation_unavailable\"}\n");
 			return;
 		}
-		archive_send_body(client, 200, "OK", "application/dicom+json",
-		                  json, json_size);
-		free(json);
+		archive_send_owned_body(client, "application/dicom+json", json, json_size);
 		return;
 	}
 	const archive_instance_record_t* record = archive_index_find_instance(index,
@@ -474,8 +450,8 @@ static void archive_send_wado_response_admitted(archive_connection_t* client,
 			size_t compact_size = 0;
 			if (archive_instance_provider_get_compact_metadata(repository, record,
 					&compact, &compact_size, error, sizeof(error))) {
-				archive_send_body(client, 200, "OK", DICOMWEB_COMPACT_METADATA_MEDIA_TYPE,
-					compact, compact_size);
+				archive_send_owned_body(client, DICOMWEB_COMPACT_METADATA_MEDIA_TYPE, compact, compact_size);
+				return;
 			} else {
 				archive_send_json(client, 406, "Not Acceptable", "{\"error\":\"compact_metadata_unavailable\"}\n");
 			}
@@ -490,8 +466,7 @@ static void archive_send_wado_response_admitted(archive_connection_t* client,
 			archive_send_json(client, 409, "Conflict", "{\"error\":\"representation_unavailable\"}\n");
 			return;
 		}
-		archive_send_body(client, 200, "OK", "application/dicom+json", json, json_size);
-		free(json);
+		archive_send_owned_body(client, "application/dicom+json", json, json_size);
 		return;
 	}
 
@@ -545,8 +520,8 @@ static void archive_send_wado_response_admitted(archive_connection_t* client,
 	platform_mutex_lock(&archive_response_budget_mutex);
 	bool admitted = frame_bytes + overhead <= ARCHIVE_RESPONSE_MEMORY_BUDGET - archive_response_bytes_reserved;
 	if (admitted) {
-		*reservation = frame_bytes + overhead;
-		archive_response_bytes_reserved += *reservation;
+		client->reservation = frame_bytes + overhead;
+		archive_response_bytes_reserved += client->reservation;
 	}
 	platform_mutex_unlock(&archive_response_budget_mutex);
 	if (!admitted) {
@@ -554,44 +529,67 @@ static void archive_send_wado_response_admitted(archive_connection_t* client,
 		return;
 	}
 
-	archive_instance_frame_t* frames = arena_push_array(
-		&threadlocal_thread_memory->temp_arena,
-		ARCHIVE_MAX_FRAMES_PER_REQUEST, archive_instance_frame_t);
-	memset(frames, 0, ARCHIVE_MAX_FRAMES_PER_REQUEST * sizeof(*frames));
+	archive_frame_job_t* job = calloc(1, sizeof(*job));
+	if (!job) {
+		archive_send_json(client, 503, "Service Unavailable", "{\"error\":\"allocation_failed\"}\n");
+		return;
+	}
+	client->job = job;
+	job->route = *route;
+	job->selected = selected;
+	job->count = frame_count;
+	job->record = record;
+	job->repository = repository;
+	memcpy(job->numbers, frame_numbers, frame_count * sizeof(*frame_numbers));
+}
+
+static bool archive_continue_frames(archive_connection_t* client) {
+	archive_frame_job_t* job = client->job;
+	archive_instance_frame_t* frames = job->frames;
+	i32 frame_count = job->count;
+	char error[256];
+	while (job->loaded < frame_count) {
+		i32 run = 0;
+		if (get_seconds_elapsed(client->accepted_at, get_clock()) * 1000 >= ARCHIVE_REQUEST_DEADLINE_MS) {
+			return false;
+		}
+		if (job->pending) {
+			if (job->status == ARCHIVE_S3_RECONNECT) {
+				if (archive_s3_reconnect(archive_frame_read_request(job->pending))) {
+					job->status = ARCHIVE_S3_AGAIN;
+					return true;
+				}
+			} else if (job->status == ARCHIVE_S3_DONE) {
+				run = archive_frame_read_finish(job->pending, frames + job->loaded);
+				job->pending = NULL;
+			}
+		} else {
+			run = archive_instance_provider_get_frame_run(job->repository, job->record, job->numbers + job->loaded,
+					frame_count - job->loaded, &job->selected, frames + job->loaded, &job->pending, error, sizeof(error));
+			if (job->pending) {
+				job->status = ARCHIVE_S3_AGAIN;
+				return true;
+			}
+		}
+		if (!run) {
+			archive_send_json(client, 409, "Conflict", "{\"error\":\"frame_unavailable\"}\n");
+			return false;
+		}
+		job->loaded += run;
+	}
 	static const char boundary[] = "slidescape-frame-boundary";
 	size_t body_size = 0;
-	i32 loaded = 0;
 	for (i32 i = 0; i < frame_count; ++i) {
-		if (i == loaded) {
-			if (!archive_set_client_timeout(client)) {
-				archive_destroy_frames(frames, loaded);
-				return;
-			}
-			i32 run = archive_instance_provider_get_frame_run(repository, record, frame_numbers + i,
-				frame_count - i, &selected, frames + i, error, sizeof(error));
-			if (!run) {
-				fprintf(stderr, "archive frame retrieval failed: %s\n", error);
-				archive_destroy_frames(frames, loaded);
-				archive_send_json(client, 409, "Conflict", "{\"error\":\"frame_unavailable\"}\n");
-				return;
-			}
-			loaded += run;
-		}
 		char part_header[768];
-		memrw_t part_header_builder;
-		archive_memrw_init_fixed(&part_header_builder, part_header, sizeof(part_header));
-		archive_write_frame_part_header(&part_header_builder, i != 0, boundary,
-		                                frames + i, route, frame_numbers[i]);
-		size_t part_header_size = part_header_builder.used_size;
+		memrw_t builder;
+		archive_memrw_init_fixed(&builder, part_header, sizeof(part_header));
+		archive_write_frame_part_header(&builder, i != 0, boundary, frames + i, &job->route, job->numbers[i]);
 		if (frames[i].size > ARCHIVE_MAX_MULTIPART_RESPONSE_SIZE - body_size ||
-		    part_header_size > ARCHIVE_MAX_MULTIPART_RESPONSE_SIZE -
-		                               body_size - frames[i].size) {
-			archive_destroy_frames(frames, loaded);
-			archive_send_json(client, 413, "Content Too Large",
-			                  "{\"error\":\"frame_response_too_large\"}\n");
-			return;
+		    builder.used_size > ARCHIVE_MAX_MULTIPART_RESPONSE_SIZE - body_size - frames[i].size) {
+			archive_send_json(client, 413, "Content Too Large", "{\"error\":\"frame_response_too_large\"}\n");
+			return false;
 		}
-		body_size += part_header_size + frames[i].size;
+		body_size += builder.used_size + frames[i].size;
 	}
 	char closing[64];
 	memrw_t closing_builder;
@@ -601,9 +599,8 @@ static void archive_send_wado_response_admitted(archive_connection_t* client,
 	memrw_write_literal("--\r\n", &closing_builder);
 	size_t closing_size = closing_builder.used_size;
 	if (closing_size > ARCHIVE_MAX_MULTIPART_RESPONSE_SIZE - body_size) {
-		archive_destroy_frames(frames, frame_count);
 		archive_send_json(client, 500, "Internal Server Error", "{\"error\":\"frame_response_failed\"}\n");
-		return;
+		return false;
 	}
 	body_size += closing_size;
 	char content_type[160];
@@ -624,12 +621,14 @@ static void archive_send_wado_response_admitted(archive_connection_t* client,
 		memrw_t part_header_builder;
 		archive_memrw_init_fixed(&part_header_builder, part_header, sizeof(part_header));
 		archive_write_frame_part_header(&part_header_builder, i != 0, boundary,
-			frames + i, route, frame_numbers[i]);
-		sent = sent && archive_send_all(client, part_header, part_header_builder.used_size) &&
-			archive_send_all(client, (const char*)frames[i].data, frames[i].size);
-		archive_instance_frame_destroy(frames + i);
+			frames + i, &job->route, job->numbers[i]);
+		sent = sent && archive_copy_output(client, part_header, part_header_builder.used_size) &&
+			archive_append_output(client, frames[i].data, frames[i].size, NULL);
 	}
-	if (sent) archive_send_all(client, closing, closing_size);
+	if (sent) {
+		archive_copy_output(client, closing, closing_size);
+	}
+	return false;
 }
 
 static void archive_send_wado_response(archive_connection_t* client,
@@ -646,19 +645,13 @@ static void archive_send_wado_response(archive_connection_t* client,
 		archive_send_json(client, 503, "Service Unavailable", "{\"error\":\"response_budget_busy\"}\n");
 		return;
 	}
-	archive_send_wado_response_admitted(client, repository, index, route, request_headers, &reservation);
-	platform_mutex_lock(&archive_response_budget_mutex);
-	archive_response_bytes_reserved -= reservation;
-	platform_mutex_unlock(&archive_response_budget_mutex);
+	client->reservation = reservation;
+	archive_send_wado_response_admitted(client, repository, index, route, request_headers);
 }
 
 static void archive_handle_request_with_buffer(archive_connection_t* client,
 		const archive_repository_t* repository, const archive_index_t* index,
 		char* request) {
-	if (!archive_read_request_headers(client, request, ARCHIVE_REQUEST_HEADER_LIMIT + 1)) {
-		archive_send_json(client, 400, "Bad Request", "{\"error\":\"invalid_request_headers\"}\n");
-		return;
-	}
 	char method_text[16] = {0};
 	char target[2048] = {0};
 	char version[16] = {0};
@@ -691,7 +684,7 @@ static void archive_handle_request_with_buffer(archive_connection_t* client,
 		archive_send_json(client, 404, "Not Found", "{\"error\":\"route_not_found\"}\n");
 		return;
 	}
-	archive_profile_route = archive_route_kind_string(route.kind);
+	client->route_name = archive_route_kind_string(route.kind);
 	if (route.kind == ARCHIVE_ROUTE_HEALTH) {
 		archive_instance_provider_cache_stats_t stats =
 			archive_instance_provider_get_cache_stats();
@@ -701,6 +694,11 @@ static void archive_handle_request_with_buffer(archive_connection_t* client,
 		memrw_write_literal("{\"status\":\"ok\",\"service\":\"slidescape-pathology-archive\","
 			"\"repositorySchemaVersion\":", &builder);
 		archive_memrw_write_u64(&builder, ARCHIVE_REPOSITORY_SCHEMA_VERSION);
+		platform_mutex_lock(&archive_response_budget_mutex);
+		size_t reserved = archive_response_bytes_reserved;
+		platform_mutex_unlock(&archive_response_budget_mutex);
+		memrw_write_literal(",\"responseBytesReserved\":", &builder);
+		archive_memrw_write_u64(&builder, reserved);
 		memrw_write_literal(",\"part10Cache\":{\"resident\":", &builder);
 		archive_memrw_write_u64(&builder, (u64)stats.resident_count);
 		memrw_write_literal(",\"capacity\":", &builder);
@@ -751,51 +749,357 @@ static void archive_handle_request_with_buffer(archive_connection_t* client,
 	archive_send_json(client, 501, "Not Implemented", body);
 }
 
-static void archive_handle_request(archive_connection_t* client, const archive_repository_t* repository,
-		const archive_index_t* index) {
-	temp_memory_t temp = begin_temp_memory_on_local_thread();
-	char* request = arena_push_array(&threadlocal_thread_memory->temp_arena,
-	                                 ARCHIVE_REQUEST_HEADER_LIMIT + 1, char);
-	memset(request, 0, ARCHIVE_REQUEST_HEADER_LIMIT + 1);
-	archive_handle_request_with_buffer(client, repository, index, request);
-	release_temp_memory(&temp);
-}
-
 static void archive_handle_client_task(i32 logical_thread_index, void* userdata) {
 	(void)logical_thread_index;
-	archive_client_task_t* task = (archive_client_task_t*)userdata;
-	archive_connection_t* connection = task->connection;
-	i64 start = archive_profile_requests ? get_clock() : 0;
-	archive_profile_send_ms = archive_profile_read_ms = 0;
-	archive_profile_route = "invalid";
-	connection->keep_alive = false;
-	connection->sent_headers = false;
-	connection->send_failed = false;
-	connection->body_remaining = 0;
-	if (archive_set_client_timeout(connection))
-		archive_handle_request(connection, task->repository, task->index);
-	if (archive_profile_requests) {
-		double elapsed = get_seconds_elapsed(start, get_clock()) * 1000.0;
-		fprintf(stderr, "archive timing: route=%s queue=%.3f ms receive=%.3f ms work=%.3f ms send=%.3f ms total=%.3f ms\n",
-			archive_profile_route,
-			get_seconds_elapsed(connection->accepted_at, start) * 1000.0,
-			archive_profile_read_ms, MAX(0.0, elapsed - archive_profile_read_ms - archive_profile_send_ms),
-			archive_profile_send_ms, get_seconds_elapsed(connection->accepted_at, get_clock()) * 1000.0);
+	archive_client_task_t* task = userdata;
+	archive_connection_t* client = task->connection;
+	client->queue_ms += get_seconds_elapsed(client->queued_at, get_clock()) * 1000.0;
+	temp_memory_t temp = begin_temp_memory_on_local_thread();
+	if (!client->job) {
+		archive_handle_request_with_buffer(client, task->repository, task->index, client->headers);
 	}
-	if (connection->keep_alive && connection->sent_headers && !connection->send_failed &&
-	    connection->body_remaining == 0) {
-		connection->idle_since = get_clock();
-		platform_mutex_lock(&archive_returned_mutex);
-		if (archive_returned_count < ARCHIVE_MAX_IDLE_CONNECTIONS) {
-			archive_returned[archive_returned_count++] = connection;
-			connection = NULL;
+	bool pending = client->job && archive_continue_frames(client);
+	release_temp_memory(&temp);
+	archive_phase_t next = ARCHIVE_CLOSED;
+	if (pending) {
+		next = ARCHIVE_STORAGE;
+	} else if (client->first && !client->send_failed) {
+		next = ARCHIVE_WRITING;
+		client->output_ready = get_clock();
+		client->last_progress = client->output_ready;
+	}
+	/* Publish last. The listener can immediately free or redispatch client. */
+	atomic_store_release(&client->phase, next);
+	send(archive_wake_sender, "w", 1, 0);
+}
+
+#if defined(_WIN32)
+typedef WSAPOLLFD archive_poll_fd_t;
+#define archive_poll WSAPoll
+#else
+typedef struct pollfd archive_poll_fd_t;
+#define archive_poll poll
+#endif
+
+static bool archive_nonblocking(archive_socket_t fd) {
+#if defined(_WIN32)
+	u_long enabled = 1;
+	return ioctlsocket(fd, FIONBIO, &enabled) == 0;
+#else
+	int flags = fcntl(fd, F_GETFL);
+	return flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
+#endif
+}
+
+static bool archive_socket_would_block(void) {
+#if defined(_WIN32)
+	int error = WSAGetLastError();
+	return error == WSAEWOULDBLOCK || error == WSAEINTR;
+#else
+	return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
+#endif
+}
+
+/* A datagram wakes poll across all supported platforms. If the receive
+ * buffer fills, a previous notification is already waiting for the listener. */
+static bool archive_open_wakeup(archive_socket_t* receiver) {
+	*receiver = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+	archive_wake_sender = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+	struct sockaddr_in address = {0};
+	address.sin_family = AF_INET;
+	address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+#if defined(_WIN32)
+	int length = sizeof(address);
+#else
+	socklen_t length = sizeof(address);
+#endif
+	return *receiver != ARCHIVE_INVALID_SOCKET && archive_wake_sender != ARCHIVE_INVALID_SOCKET &&
+			bind(*receiver, (struct sockaddr*)&address, sizeof(address)) == 0 &&
+			getsockname(*receiver, (struct sockaddr*)&address, &length) == 0 &&
+			connect(archive_wake_sender, (struct sockaddr*)&address, length) == 0 &&
+			archive_nonblocking(*receiver) && archive_nonblocking(archive_wake_sender);
+}
+
+static void archive_dispatch(archive_connection_t* client, const archive_repository_t* repository,
+		const archive_index_t* index) {
+	client->queued_at = get_clock();
+	archive_client_task_t task = {client, repository, index};
+	atomic_store_release(&client->phase, ARCHIVE_WORKER);
+	if (!thread_pool_submit_task(&global_thread_pool, archive_handle_client_task, &task, sizeof(task))) {
+		client->keep_alive = false;
+		archive_send_json(client, 503, "Service Unavailable", "{\"error\":\"server_busy\"}\n");
+		client->output_ready = get_clock();
+		client->last_progress = client->output_ready;
+		atomic_store_release(&client->phase, client->send_failed ? ARCHIVE_CLOSED : ARCHIVE_WRITING);
+	}
+}
+
+static void archive_receive_headers(archive_connection_t* client, const archive_repository_t* repository,
+		const archive_index_t* index) {
+	/* Peek only to find the terminator. Leave pipelined bytes in the socket. */
+	size_t used = client->header_bytes;
+	int available = (int)recv(client->socket, client->headers + used, ARCHIVE_REQUEST_HEADER_LIMIT - (int)used, MSG_PEEK);
+	if (available <= 0) {
+		if (!available || !archive_socket_would_block()) {
+			client->phase = ARCHIVE_CLOSED;
 		}
-		platform_mutex_unlock(&archive_returned_mutex);
+		return;
 	}
-	if (connection) {
-		archive_socket_close(connection->socket);
-		free(connection);
+	client->headers[used + available] = 0;
+	char* end = strstr(client->headers + (used > 3 ? used - 3 : 0), "\r\n\r\n");
+	int want = end ? (int)(end + 4 - client->headers - used) : available;
+	int received = (int)recv(client->socket, client->headers + used, want, 0);
+	if (received <= 0) {
+		if (!received || !archive_socket_would_block()) {
+			client->phase = ARCHIVE_CLOSED;
+		}
+		return;
 	}
+	client->header_bytes += received;
+	client->headers[client->header_bytes] = 0;
+	client->last_progress = get_clock();
+	if (end && received == want) {
+		client->receive_ms = get_seconds_elapsed(client->accepted_at, client->last_progress) * 1000.0;
+		archive_dispatch(client, repository, index);
+	} else if (client->header_bytes == ARCHIVE_REQUEST_HEADER_LIMIT) {
+		archive_send_json(client, 400, "Bad Request", "{\"error\":\"invalid_request_headers\"}\n");
+		client->output_ready = client->last_progress;
+		client->phase = client->send_failed ? ARCHIVE_CLOSED : ARCHIVE_WRITING;
+	}
+}
+
+static void archive_write_ready(archive_connection_t* client) {
+	size_t budget = ARCHIVE_WRITE_SLICE;
+	while (client->first && budget) {
+		archive_output_t* part = client->first;
+		size_t remaining = part->size - client->output_offset;
+		if (remaining) {
+			int sent = (int)send(client->socket, (const char*)part->data + client->output_offset,
+					(int)MIN(remaining, budget), 0);
+			if (sent <= 0) {
+				if (!sent || !archive_socket_would_block()) {
+					client->phase = ARCHIVE_CLOSED;
+				}
+				return;
+			}
+			client->last_progress = get_clock();
+			client->output_offset += sent;
+			budget -= sent;
+		}
+		if (client->output_offset == part->size) {
+			client->first = part->next;
+			client->output_offset = 0;
+			free(part->allocation);
+			free(part);
+		}
+	}
+	if (!client->first) {
+		i64 now = get_clock();
+		if (archive_profile_requests) {
+			double elapsed = get_seconds_elapsed(client->accepted_at, now) * 1000.0;
+			double send_ms = get_seconds_elapsed(client->output_ready, now) * 1000.0;
+			fprintf(stderr, "archive timing: route=%s queue=%.3f ms receive=%.3f ms work=%.3f ms send=%.3f ms total=%.3f ms\n",
+					client->route_name, client->queue_ms, client->receive_ms,
+					MAX(0.0, elapsed - send_ms - client->queue_ms - client->receive_ms), send_ms, elapsed);
+		}
+		archive_release_response(client);
+		client->last_progress = now;
+		client->phase = client->keep_alive ? ARCHIVE_IDLE : ARCHIVE_CLOSED;
+	}
+}
+
+/* A reset on Darwin can report readability without POLLHUP. Peek once to
+ * distinguish it from a pipelined request or a legitimate write-half-close.
+ * Leave pipelined bytes untouched until the current response is complete. */
+static bool archive_check_storage_client(archive_connection_t* client) {
+	char byte;
+	int result = (int)recv(client->socket, &byte, 1, MSG_PEEK);
+	if (result < 0) {
+		return archive_socket_would_block();
+	}
+	client->input_waiting = true;
+	if (result == 0) {
+		client->keep_alive = false;
+	}
+	return true;
+}
+
+static void archive_storage_ready(archive_connection_t* client, const archive_repository_t* repository,
+		const archive_index_t* index) {
+	archive_frame_job_t* job = client->job;
+	job->status = archive_s3_step(archive_frame_read_request(job->pending));
+	if (job->status == ARCHIVE_S3_DONE || job->status == ARCHIVE_S3_FAILED || job->status == ARCHIVE_S3_RECONNECT) {
+		archive_dispatch(client, repository, index);
+	}
+}
+
+static archive_connection_t* archive_accept_client(archive_socket_t listener) {
+	archive_socket_t fd = accept(listener, NULL, NULL);
+	if (fd == ARCHIVE_INVALID_SOCKET) {
+		return NULL;
+	}
+	int no_delay = 1;
+	setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (const char*)&no_delay, sizeof(no_delay));
+	archive_connection_t* client = calloc(1, sizeof(*client));
+	if (client) {
+		client->headers = malloc(ARCHIVE_REQUEST_HEADER_LIMIT + 1);
+	}
+	if (!client || !client->headers || !archive_nonblocking(fd)) {
+		if (client) {
+			free(client->headers);
+		}
+		free(client);
+		archive_socket_close(fd);
+		return NULL;
+	}
+	client->socket = fd;
+	client->last_progress = get_clock();
+	return client;
+}
+
+static void archive_close_client(archive_connection_t* client) {
+	archive_release_response(client);
+	archive_socket_close(client->socket);
+	free(client->headers);
+	free(client);
+}
+
+static bool archive_serve_connections(archive_socket_t listeners[2], archive_socket_t wake,
+		const archive_repository_t* repository, const archive_index_t* index, size_t max_requests) {
+	archive_connection_t* clients[ARCHIVE_MAX_CONNECTIONS] = {0};
+	int count = 0;
+	size_t handled = 0;
+	for (;;) {
+		archive_poll_fd_t fds[3 + 2 * ARCHIVE_MAX_CONNECTIONS];
+		int client_fd[ARCHIVE_MAX_CONNECTIONS];
+		int storage_fd[ARCHIVE_MAX_CONNECTIONS];
+		int listener_fd[2] = {-1, -1};
+		int nfds = 1;
+		fds[0] = (archive_poll_fd_t){.fd = wake, .events = POLLIN};
+		bool accepting = !max_requests || handled < max_requests;
+		for (int i = 0; accepting && count < ARCHIVE_MAX_CONNECTIONS && i < 2; ++i) {
+			if (listeners[i] != ARCHIVE_INVALID_SOCKET) {
+				listener_fd[i] = nfds;
+				fds[nfds++] = (archive_poll_fd_t){.fd = listeners[i], .events = POLLIN};
+			}
+		}
+		int timeout = -1;
+		i64 now = get_clock();
+		for (int i = count - 1; i >= 0; --i) {
+			archive_connection_t* client = clients[i];
+			archive_phase_t phase = atomic_load_acquire(&client->phase);
+			if (phase == ARCHIVE_WORKER) {
+				client_fd[i] = -1;
+				storage_fd[i] = -1;
+				continue;
+			}
+			int left = ARCHIVE_REQUEST_DEADLINE_MS;
+			if (phase != ARCHIVE_IDLE && phase != ARCHIVE_CLOSED) {
+				left -= (int)(get_seconds_elapsed(client->accepted_at, now) * 1000);
+			}
+			if (phase != ARCHIVE_STORAGE) {
+				int idle_left = ARCHIVE_SOCKET_IDLE_TIMEOUT_MS - (int)(get_seconds_elapsed(client->last_progress, now) * 1000);
+				left = MIN(left, idle_left);
+			}
+			if (phase == ARCHIVE_CLOSED || left <= 0 || (!accepting && phase == ARCHIVE_IDLE)) {
+				archive_close_client(client);
+				--count;
+				if (i < count) {
+					clients[i] = clients[count];
+					client_fd[i] = client_fd[count];
+					storage_fd[i] = storage_fd[count];
+				}
+				timeout = 0;
+				continue;
+			}
+			timeout = timeout < 0 ? left : MIN(timeout, left);
+			/* While storage is pending retain a client poll entry for errors/hangup. */
+			short events = phase == ARCHIVE_WRITING ? POLLOUT : POLLIN;
+			client_fd[i] = nfds;
+			fds[nfds++] = (archive_poll_fd_t){.fd = client->socket, .events = phase == ARCHIVE_STORAGE && client->input_waiting ? 0 : events};
+			storage_fd[i] = -1;
+			if (phase == ARCHIVE_STORAGE) {
+				archive_s3_request_t* request = archive_frame_read_request(client->job->pending);
+				if (client->job->status == ARCHIVE_S3_AGAIN || archive_s3_expired(request)) {
+					timeout = 0;
+				} else {
+					storage_fd[i] = nfds;
+					fds[nfds++] = (archive_poll_fd_t){.fd = archive_s3_fd(request),
+							.events = client->job->status == ARCHIVE_S3_WAIT_WRITE ? POLLOUT : POLLIN};
+					timeout = MIN(timeout, archive_s3_remaining_ms(request));
+				}
+			}
+		}
+		if (!count && !accepting) {
+			return true;
+		}
+		int ready = archive_poll(fds, nfds, timeout);
+		if (ready < 0) {
+#if !defined(_WIN32)
+			if (errno == EINTR) {
+				continue;
+			}
+#endif
+			break;
+		}
+		if (fds[0].revents) {
+			char data[256];
+			while (recv(wake, data, sizeof(data), 0) > 0) {
+				/* Drain queued notifications before rebuilding interests. */
+			}
+		}
+		for (int i = 0; i < count; ++i) {
+			if (client_fd[i] < 0) {
+				continue;
+			}
+			archive_connection_t* client = clients[i];
+			short revents = fds[client_fd[i]].revents;
+			if (revents & (POLLERR | POLLNVAL | POLLHUP)) {
+				client->phase = ARCHIVE_CLOSED;
+			} else if (client->phase == ARCHIVE_STORAGE) {
+				if ((revents & POLLIN) && !archive_check_storage_client(client)) {
+					client->phase = ARCHIVE_CLOSED;
+					continue;
+				}
+				if (storage_fd[i] < 0 || fds[storage_fd[i]].revents ||
+				    archive_s3_expired(archive_frame_read_request(client->job->pending))) {
+					archive_storage_ready(client, repository, index);
+				}
+			} else if (client->phase == ARCHIVE_WRITING && (revents & POLLOUT)) {
+				archive_write_ready(client);
+			} else if (revents & POLLIN) {
+				if (client->phase == ARCHIVE_IDLE) {
+					if (max_requests && handled >= max_requests) {
+						continue;
+					}
+					client->phase = ARCHIVE_HEADERS;
+					client->accepted_at = get_clock();
+					client->header_bytes = 0;
+					client->input_waiting = false;
+					client->queue_ms = 0;
+					client->route_name = "invalid";
+					client->keep_alive = false;
+					++client->request_count;
+					++handled;
+				}
+				archive_receive_headers(client, repository, index);
+			}
+		}
+		for (int i = 0; count < ARCHIVE_MAX_CONNECTIONS && i < 2; ++i) {
+			if (listener_fd[i] < 0 || !(fds[listener_fd[i]].revents & POLLIN)) {
+				continue;
+			}
+			archive_connection_t* client = archive_accept_client(listeners[i]);
+			if (client) {
+				clients[count++] = client;
+			}
+		}
+	}
+	thread_pool_wait_for_completion(&global_thread_pool);
+	for (int i = 0; i < count; ++i) {
+		archive_close_client(clients[i]);
+	}
+	return false;
 }
 
 int archive_http_serve(const archive_repository_t* repository, u16 port,
@@ -838,93 +1142,22 @@ int archive_http_serve(const archive_repository_t* repository, u16 port,
 	       thread_pool_get_active_worker_thread_count(&global_thread_pool));
 	fflush(stdout);
 
-	archive_connection_t* idle[ARCHIVE_MAX_IDLE_CONNECTIONS] = {0};
-	i32 idle_count = 0;
-	size_t handled = 0;
-	while (max_requests == 0 || handled < max_requests) {
-		archive_collect_returned_connections(idle, &idle_count);
-		i64 now = get_clock();
-		for (i32 i = idle_count - 1; i >= 0; --i) {
-			if (get_seconds_elapsed(idle[i]->idle_since, now) * 1000.0 >=
-			    ARCHIVE_SOCKET_IDLE_TIMEOUT_MS) {
-				archive_close_connection(idle[i]);
-				idle[i] = idle[--idle_count];
-			}
-		}
-		fd_set read_fds;
-		FD_ZERO(&read_fds);
-		FD_SET(ipv4_server, &read_fds);
-		archive_socket_t max_socket = ipv4_server;
-		if (ipv6_server != ARCHIVE_INVALID_SOCKET) {
-			FD_SET(ipv6_server, &read_fds);
-			max_socket = MAX(max_socket, ipv6_server);
-		}
-		for (i32 i = 0; i < idle_count; ++i) {
-			FD_SET(idle[i]->socket, &read_fds);
-			max_socket = MAX(max_socket, idle[i]->socket);
-		}
-		struct timeval timeout = {0, ARCHIVE_LISTENER_POLL_MS * 1000};
-#if defined(_WIN32)
-		i32 ready = select(0, &read_fds, NULL, NULL, &timeout);
-#else
-		i32 ready = select(max_socket + 1, &read_fds, NULL, NULL, &timeout);
-		if (ready < 0 && errno == EINTR) continue;
-#endif
-		if (ready < 0) {
-			fprintf(stderr, "Archive listener select failed\n");
-			break;
-		}
-		if (ready == 0) continue;
-		/* Reused connections are ready to request work. Waiting for them happens
-		 * here, outside the worker pool. */
-		for (i32 i = idle_count - 1; i >= 0 && (max_requests == 0 || handled < max_requests); --i) {
-			archive_connection_t* connection = idle[i];
-			if (!FD_ISSET(connection->socket, &read_fds)) continue;
-			idle[i] = idle[--idle_count];
-			connection->accepted_at = get_clock();
-			++connection->request_count;
-			archive_client_task_t task = {connection, repository, &index};
-			if (!thread_pool_submit_task(&global_thread_pool, archive_handle_client_task,
-			                             &task, sizeof(task))) {
-				connection->keep_alive = false;
-				archive_send_json(connection, 503, "Service Unavailable", "{\"error\":\"server_busy\"}\n");
-				archive_close_connection(connection);
-			} else if (thread_pool_get_active_worker_thread_count(&global_thread_pool) == 0) {
-				/* On a single-core host the listener is also logical worker 0. */
-				thread_pool_do_work(&global_thread_pool);
-			}
-			++handled;
-		}
-		archive_socket_t listeners[2] = {ipv4_server, ipv6_server};
-		for (i32 i = 0; i < 2; ++i) {
-			if (listeners[i] == ARCHIVE_INVALID_SOCKET ||
-			    !FD_ISSET(listeners[i], &read_fds)) continue;
-			archive_socket_t socket = accept(listeners[i], NULL, NULL);
-			if (socket == ARCHIVE_INVALID_SOCKET) continue;
-			/* Multipart responses are written in small header/body pieces. Disable
-			 * Nagle so a persistent connection does not wait for delayed ACKs. */
-			int no_delay = 1;
-			setsockopt(socket, IPPROTO_TCP, TCP_NODELAY,
-			           (const char*)&no_delay, sizeof(no_delay));
-			archive_connection_t* connection = calloc(1, sizeof(*connection));
-			if (!connection) {
-				archive_socket_close(socket);
-				continue;
-			}
-			connection->socket = socket;
-			connection->idle_since = get_clock();
-			archive_add_idle_connection(idle, &idle_count, connection);
-		}
-	}
-	for (i32 i = 0; i < idle_count; ++i) archive_close_connection(idle[i]);
-	archive_socket_close(ipv4_server);
-	if (ipv6_server != ARCHIVE_INVALID_SOCKET) archive_socket_close(ipv6_server);
+	archive_socket_t wake = ARCHIVE_INVALID_SOCKET;
+	archive_socket_t listeners[2] = {ipv4_server, ipv6_server};
+	bool success = archive_open_wakeup(&wake) && archive_serve_connections(listeners, wake, repository, &index, max_requests);
 	thread_pool_wait_for_completion(&global_thread_pool);
-	idle_count = 0;
-	archive_collect_returned_connections(idle, &idle_count);
-	for (i32 i = 0; i < idle_count; ++i) archive_close_connection(idle[i]);
+	if (wake != ARCHIVE_INVALID_SOCKET) {
+		archive_socket_close(wake);
+	}
+	if (archive_wake_sender != ARCHIVE_INVALID_SOCKET) {
+		archive_socket_close(archive_wake_sender);
+	}
+	archive_socket_close(ipv4_server);
+	if (ipv6_server != ARCHIVE_INVALID_SOCKET) {
+		archive_socket_close(ipv6_server);
+	}
 	archive_index_destroy(&index);
 	archive_instance_provider_shutdown();
 	archive_socket_shutdown();
-	return max_requests != 0 && handled == max_requests ? 0 : 1;
+	return success ? 0 : 1;
 }

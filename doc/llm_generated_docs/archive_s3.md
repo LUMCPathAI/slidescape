@@ -157,3 +157,43 @@ Service CPU time was 0.31–0.34 seconds per full replay across all settings.
 Four workers gave the lowest interactive latency on this fixture. The benefit
 came primarily from overlapping independent requests. A serial client saw
 similar throughput across all settings.
+
+## Readiness-driven archive I/O on two vCPUs, 9 December 2026
+
+The four-worker live service at revision `768805e` and a temporary four-worker
+candidate served the same S3-backed ZIP with local objects masked. For the
+sustained test a client on the Ubuntu node issued 768 four-frame requests per
+pass over warmed persistent connections, cycling through 48 frame groups.
+Each pass verified the 3,072 ordered frame payloads against the baseline using
+SHA-256. The ranges below cover two passes in baseline/candidate/candidate/baseline
+order at each concurrency. Client throughput includes sending each request and
+receiving its complete multipart body. Hashing happened after the timed interval.
+
+| Local client workload | Live four-worker service | Readiness-driven service |
+| --- | ---: | ---: |
+| 8 connections, frames/s | 1,457–1,677 | 2,397–2,739 |
+| 8 connections, p95 four-frame request (ms) | 23–30 | 18–24 |
+| 32 connections, frames/s | 1,499–1,681 | 6,596–7,442 |
+| 32 connections, p95 four-frame request (ms) | 84–138 | 25–44 |
+
+Through the SSH tunnel the short eight-connection workload delivered 630–665
+frames/s on the live service and 641–658 on the candidate. A single Mac viewer
+replayed the native-resolution diagonal pan four times per service. Candidate
+mean request-to-first-draw latency was 95–101 ms across those four runs. Visible
+coverage was about 95% in three runs and 46% in one. The live service gave
+96–159 ms and 86–95% coverage. The low-coverage run had a temporary spike in
+viewer HTTP time. Its cause was unconfirmed and it did not recur in the two
+additional instrumented passes. Latency of tiles actually drawn during a pan
+must be interpreted alongside visible coverage.
+
+A second client on the node then drained an 11,081,311-byte response slowly
+throughout one viewer replay per service. Mean request-to-first-draw was 101 ms
+on the live service and 93 ms on the candidate, with roughly 95% coverage on
+both. The offline regression isolates the backpressure case with a single
+worker and checks that the byte reservation returns to zero on disconnect.
+
+Two simultaneous Mac viewer processes also replayed the same pan against each
+service. The two candidate viewers averaged 87 and 97 ms to first draw with
+95.1% coverage. The live viewers averaged 96 and 102 ms with 94.6–94.7%
+coverage. All viewer passes finished with zero failed requests and zero
+fallbacks. The temporary candidate was used for this comparison only.

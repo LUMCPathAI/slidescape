@@ -83,11 +83,18 @@ bool archive_instance_provider_get_frame(const archive_repository_t* repository,
 		const archive_instance_record_t* record, u32 one_based_frame,
 		const archive_frame_representation_t* representation,
 		archive_instance_frame_t* frame, char* error, size_t error_capacity);
-/* Returns the number of frames initialized in request order, or zero on failure.
- * Keep the returned group together until all frames have been consumed. */
+typedef struct archive_frame_read_t archive_frame_read_t;
+/* A suspended stored read pins its source and owns its buffer. Finish
+ * transfers validated frame buffers into frames. Cancel releases the pin. */
+struct archive_s3_request_t* archive_frame_read_request(archive_frame_read_t* read);
+void archive_frame_read_cancel(archive_frame_read_t* read);
+i32 archive_frame_read_finish(archive_frame_read_t* read, archive_instance_frame_t* frames);
+/* Returns frames completed synchronously. A zero result with *pending set
+ * suspends the run, otherwise zero indicates failure. */
 i32 archive_instance_provider_get_frame_run(const archive_repository_t* repository,
 		const archive_instance_record_t* record, const u32* numbers, i32 count,
 		const archive_frame_representation_t* representation, archive_instance_frame_t* frames,
+		archive_frame_read_t** pending,
 		char* error, size_t error_capacity);
 void archive_instance_frame_destroy(archive_instance_frame_t* frame);
 

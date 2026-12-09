@@ -19,6 +19,12 @@
 #include "common.h"
 #if defined(_WIN32)
 #include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <errno.h>
+#include <netdb.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #endif
 #include "platform.h"
 #include "viewer.h"
@@ -52,6 +58,11 @@ struct tls_connection_t {
 	i64 sockfd;
 	bool use_tls;
 	mbedtls_net_context server_fd;
+	struct addrinfo* addresses;
+	struct addrinfo* next_address;
+	bool connecting;
+	bool connected;
+	bool handshake_done;
 	mbedtls_ssl_context ssl;
 	mbedtls_ssl_config conf;
 	mbedtls_x509_crt cacert;
@@ -152,6 +163,28 @@ mbedtls_x509_crt* ssl_cert_load_defaults() {
 }
 
 
+static int remote_configure_tls(tls_connection_t* connection, const char* hostname) {
+	mbedtls_x509_crt* chain = ssl_cert_load_defaults();
+	if (!chain) {
+		return MBEDTLS_ERR_X509_FILE_IO_ERROR;
+	}
+	connection->cacert = *chain;
+	free(chain);
+	int ret = mbedtls_ssl_config_defaults(&connection->conf, MBEDTLS_SSL_IS_CLIENT,
+			MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT);
+	if (ret != 0) {
+		return ret;
+	}
+	mbedtls_ssl_conf_authmode(&connection->conf, MBEDTLS_SSL_VERIFY_REQUIRED);
+	mbedtls_ssl_conf_ca_chain(&connection->conf, &connection->cacert, NULL);
+	mbedtls_ssl_conf_read_timeout(&connection->conf, 250);
+	ret = mbedtls_ssl_setup(&connection->ssl, &connection->conf);
+	if (ret != 0) {
+		return ret;
+	}
+	return mbedtls_ssl_set_hostname(&connection->ssl, hostname);
+}
+
 tls_connection_t* open_remote_connection(const char* hostname, i32 portno, void* alloced_mem_for_struct) {
 	/* Mbed TLS 4 uses PSA's process-wide RNG and key store. Initialize before
 	 * touching library objects so Windows threading callbacks are installed. */
@@ -161,10 +194,9 @@ tls_connection_t* open_remote_connection(const char* hostname, i32 portno, void*
 		return NULL;
 	}
 
-	int ret = 1, len;
+	int ret = 1;
 	int exit_code = MBEDTLS_EXIT_FAILURE;
 	uint32_t flags;
-	unsigned char buf[1024];
 	tls_connection_t* connection = (tls_connection_t*) alloced_mem_for_struct;
 	connection->use_tls = true;
 	connection->start_clock = get_clock();
@@ -176,23 +208,6 @@ tls_connection_t* open_remote_connection(const char* hostname, i32 portno, void*
 	mbedtls_ssl_init( &connection->ssl );
 	mbedtls_ssl_config_init( &connection->conf );
 	mbedtls_x509_crt_init( &connection->cacert );
-
-	/*
-	 * 0. Initialize certificates
-	 */
-	console_print_verbose( "  . Loading the CA root certificate ..." );
-
-    mbedtls_x509_crt* chain = ssl_cert_load_defaults();
-    if (chain) {
-        memcpy(&connection->cacert, chain, sizeof(mbedtls_x509_crt));
-        free(chain);
-    } else {
-        console_print_error(" failed\n  ! no trusted operating-system CA certificates could be loaded\n");
-        ret = MBEDTLS_ERR_X509_FILE_IO_ERROR;
-        goto exit;
-    }
-
-	console_print_verbose( " ok (%d skipped)\n", ret );
 
 	/*
      * 1. Start the connection
@@ -211,39 +226,10 @@ tls_connection_t* open_remote_connection(const char* hostname, i32 portno, void*
 
 	console_print_verbose( " ok\n" );
 
-	/*
-	 * 2. Setup stuff
-	 */
-	console_print_verbose( "  . Setting up the SSL/TLS structure..." );
-
-	if( ( ret = mbedtls_ssl_config_defaults( &connection->conf,
-	                                         MBEDTLS_SSL_IS_CLIENT,
-	                                         MBEDTLS_SSL_TRANSPORT_STREAM,
-	                                         MBEDTLS_SSL_PRESET_DEFAULT ) ) != 0 )
-	{
-		console_print_error( " failed\n  ! mbedtls_ssl_config_defaults returned %d\n\n", ret );
+	ret = remote_configure_tls(connection, hostname);
+	if (ret != 0) {
 		goto exit;
 	}
-
-	console_print_verbose( " ok\n" );
-
-	/* Remote slide data and credentials must never cross an unverified TLS connection. */
-	mbedtls_ssl_conf_authmode( &connection->conf, MBEDTLS_SSL_VERIFY_REQUIRED );
-	mbedtls_ssl_conf_ca_chain( &connection->conf, &connection->cacert, NULL );
-	mbedtls_ssl_conf_read_timeout( &connection->conf, 250 );
-
-	if( ( ret = mbedtls_ssl_setup( &connection->ssl, &connection->conf ) ) != 0 )
-	{
-		console_print_error( " failed\n  ! mbedtls_ssl_setup returned %d\n\n", ret );
-		goto exit;
-	}
-
-	if( ( ret = mbedtls_ssl_set_hostname( &connection->ssl, hostname ) ) != 0 )
-	{
-		console_print_error( " failed\n  ! mbedtls_ssl_set_hostname returned %d\n\n", ret );
-		goto exit;
-	}
-
 	mbedtls_ssl_set_bio( &connection->ssl, &connection->server_fd, mbedtls_net_send,
 	                     mbedtls_net_recv, mbedtls_net_recv_timeout );
 
@@ -290,6 +276,7 @@ tls_connection_t* open_remote_connection(const char* hostname, i32 portno, void*
 
 //	mbedtls_ssl_close_notify( &connection->ssl );
 
+	connection->handshake_done = true;
 	exit_code = MBEDTLS_EXIT_SUCCESS;
 
 	exit:
@@ -316,7 +303,10 @@ tls_connection_t* open_remote_connection(const char* hostname, i32 portno, void*
 }
 
 float close_remote_connection(tls_connection_t* connection) {
-	if (connection->use_tls) {
+	if (connection->addresses) {
+		freeaddrinfo(connection->addresses);
+	}
+	if (connection->use_tls && connection->handshake_done) {
 		mbedtls_ssl_close_notify(&connection->ssl);
 	}
 
@@ -540,4 +530,143 @@ void http_response_destroy(http_response_t* response) {
     ASSERT(response);
     memrw_destroy(&response->buffer);
     free(response);
+}
+
+tls_connection_t* remote_stream_prepare(const char* hostname, const char* port, bool use_tls) {
+	tls_connection_t* connection = calloc(1, sizeof(*connection));
+	if (!connection) {
+		return NULL;
+	}
+	mbedtls_net_init(&connection->server_fd);
+	connection->start_clock = get_clock();
+	connection->use_tls = use_tls;
+	if (use_tls) {
+		mbedtls_ssl_init(&connection->ssl);
+		mbedtls_ssl_config_init(&connection->conf);
+		mbedtls_x509_crt_init(&connection->cacert);
+		if (slidescape_crypto_init() != PSA_SUCCESS || remote_configure_tls(connection, hostname) != 0) {
+			remote_connection_close_and_free(connection);
+			return NULL;
+		}
+		mbedtls_ssl_set_bio(&connection->ssl, &connection->server_fd, mbedtls_net_send, mbedtls_net_recv, NULL);
+	}
+	struct addrinfo hints = {0};
+	hints.ai_socktype = SOCK_STREAM;
+	hints.ai_protocol = IPPROTO_TCP;
+	if (getaddrinfo(hostname, port, &hints, &connection->addresses) != 0) {
+		remote_connection_close_and_free(connection);
+		return NULL;
+	}
+	connection->next_address = connection->addresses;
+	return connection;
+}
+
+bool remote_stream_wait(tls_connection_t* connection, remote_io_status_t interest, u32 timeout_ms) {
+	uint32_t direction = interest == REMOTE_IO_READ ? MBEDTLS_NET_POLL_READ : MBEDTLS_NET_POLL_WRITE;
+	return mbedtls_net_poll(&connection->server_fd, direction, timeout_ms) > 0;
+}
+
+int remote_stream_fd(const tls_connection_t* connection) {
+	return connection->server_fd.fd;
+}
+
+static remote_io_status_t remote_stream_status(int result) {
+	if (result == MBEDTLS_ERR_SSL_WANT_READ) {
+		return REMOTE_IO_READ;
+	}
+	if (result == MBEDTLS_ERR_SSL_WANT_WRITE) {
+		return REMOTE_IO_WRITE;
+	}
+	return REMOTE_IO_FAILED;
+}
+
+remote_io_status_t remote_stream_connect(tls_connection_t* connection) {
+	if (connection->connecting) {
+		int error = 0;
+#if WINDOWS
+		int length = sizeof(error);
+#else
+		socklen_t length = sizeof(error);
+#endif
+		connection->connected = getsockopt(connection->server_fd.fd, SOL_SOCKET, SO_ERROR,
+				(char*)&error, &length) == 0 && error == 0;
+		connection->connecting = false;
+		if (!connection->connected) {
+			mbedtls_net_free(&connection->server_fd);
+		}
+	}
+	while (!connection->connected) {
+		struct addrinfo* addr = connection->next_address;
+		if (!addr) {
+			return REMOTE_IO_FAILED;
+		}
+		connection->next_address = addr->ai_next;
+#if WINDOWS
+		SOCKET fd = socket(addr->ai_family, addr->ai_socktype, addr->ai_protocol);
+		if (fd == INVALID_SOCKET) {
+			continue;
+		}
+		if (fd > INT_MAX) {
+			closesocket(fd);
+			continue;
+		}
+#else
+		int fd = socket(addr->ai_family, addr->ai_socktype, addr->ai_protocol);
+		if (fd < 0) {
+			continue;
+		}
+#endif
+		connection->server_fd.fd = (int)fd;
+		if (mbedtls_net_set_nonblock(&connection->server_fd) == 0) {
+			if (connect(fd, addr->ai_addr, (int)addr->ai_addrlen) == 0) {
+				connection->connected = true;
+				break;
+			}
+#if WINDOWS
+			connection->connecting = WSAGetLastError() == WSAEWOULDBLOCK;
+#else
+			connection->connecting = errno == EINPROGRESS || errno == EINTR;
+#endif
+			if (connection->connecting) {
+				return REMOTE_IO_WRITE;
+			}
+		}
+		mbedtls_net_free(&connection->server_fd);
+	}
+	if (connection->addresses) {
+		freeaddrinfo(connection->addresses);
+		connection->addresses = NULL;
+		connection->next_address = NULL;
+	}
+	if (connection->use_tls && !connection->handshake_done) {
+		int result = mbedtls_ssl_handshake(&connection->ssl);
+		if (result != 0) {
+			return remote_stream_status(result);
+		}
+		connection->handshake_done = true;
+	}
+	return REMOTE_IO_READY;
+}
+
+remote_io_status_t remote_stream_io(tls_connection_t* connection, bool writing,
+		void* buffer, size_t size, size_t* transferred) {
+	int result;
+	if (connection->use_tls) {
+		result = writing ? mbedtls_ssl_write(&connection->ssl, buffer, size)
+		                 : mbedtls_ssl_read(&connection->ssl, buffer, size);
+	} else {
+		result = writing ? mbedtls_net_send(&connection->server_fd, buffer, size)
+		                 : mbedtls_net_recv(&connection->server_fd, buffer, size);
+	}
+	if (result == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) {
+		return REMOTE_IO_RETRY;
+	}
+	if (result == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) {
+		result = 0;
+	}
+	if (result < 0) {
+		return remote_stream_status(result);
+	}
+	*transferred = (size_t)result;
+	return REMOTE_IO_READY;
 }

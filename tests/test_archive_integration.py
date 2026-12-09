@@ -36,7 +36,7 @@ def sequence(group, tag, *items):
         struct.pack('<HHI', 0xfffe, 0xe000, len(item)) + item for item in items))
 
 
-def write_slide(path, number, series=None, *, truncated=False, sparse=False):
+def write_slide(path, number, series=None, *, truncated=False, sparse=False, tile_side=2):
     study = '2.25.100'
     series = f'2.25.{series or (200 + number)}'
     sop = f'2.25.{300 + number}'
@@ -51,9 +51,9 @@ def write_slide(path, number, series=None, *, truncated=False, sparse=False):
     data += e(0x20, 0x13, 'IS', '1')
     data += e(0x20, 0x9311, 'CS', 'TILED_SPARSE' if sparse else 'TILED_FULL')
     data += us(2, 3) + e(0x28, 4, 'CS', 'RGB') + us(6, 0)
-    data += e(0x28, 8, 'IS', '2') + us(0x10, 2) + us(0x11, 2)
+    data += e(0x28, 8, 'IS', '2') + us(0x10, tile_side) + us(0x11, tile_side)
     data += us(0x100, 8) + us(0x101, 8) + us(0x102, 7) + us(0x103, 0)
-    data += e(0x48, 6, 'UL', struct.pack('<I', 4)) + e(0x48, 7, 'UL', struct.pack('<I', 2))
+    data += e(0x48, 6, 'UL', struct.pack('<I', tile_side * 2)) + e(0x48, 7, 'UL', struct.pack('<I', tile_side))
     data += sequence(0x48, 8, e(0x40, 0x72a, 'DS', '12.5') +
                      e(0x40, 0x73a, 'DS', '7.25') + e(0x40, 0x74a, 'DS', '125'))
     data += e(0x48, 0x102, 'DS', '1\\0\\0\\0\\1\\0')
@@ -71,7 +71,11 @@ def write_slide(path, number, series=None, *, truncated=False, sparse=False):
             frames.append(sequence(0x48, 0x21a, position) +
                           sequence(0x48, 0x207, e(0x48, 0x106, 'SH', 'A')))
         data += sequence(0x5200, 0x9230, *frames)
-    pixels = bytes(range(24)) if not truncated else b'\0\1'
+    pixel_count = 2 * tile_side * tile_side * 3
+    pattern = bytes(range(24))
+    pixels = (pattern * ((pixel_count + 23) // 24))[:pixel_count]
+    if truncated:
+        pixels = b'\0\1'
     data += e(0x7fe0, 0x10, 'OB', pixels)
     path.write_bytes(data)
     return f'/dicom-web/studies/{study}/series/{series}/instances/{sop}'

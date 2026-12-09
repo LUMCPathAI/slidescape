@@ -4,10 +4,12 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hashlib
 import hmac
+import json
 import os
 from pathlib import Path
 import socket
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -34,17 +36,21 @@ def exercise(binary, root):
     source = root / 'fixture.zip'
     with zipfile.ZipFile(source, 'w', compression=zipfile.ZIP_STORED) as archive:
         archive.write(dcm, 'fixture.dcm')
+    large = root / 'large.dcm'
+    large_path = write_slide(large, 4, tile_side=1024)
     repo = root / 'repo'
     run(binary, 'init', repo)
     run(binary, 'ingest', repo, '--source', source)
     run(binary, 'ingest', repo, '--source', tree)
+    run(binary, 'ingest', repo, '--source', large)
     with sqlite3.connect(repo / 'archive.sqlite3') as database:
         keys = database.execute("SELECT storage_key FROM object WHERE storage_key LIKE 'objects/%'").fetchall()
     objects = {}
     for key, in keys:
         objects['/bucket/trial/' + key] = (repo / key).read_bytes()
         (repo / key).unlink()
-    assert len(objects) == 3
+    assert len(objects) == 4
+    large.unlink()
     source.unlink()
     dcm.unlink()
     for file in tree.iterdir():
@@ -80,6 +86,11 @@ def exercise(binary, root):
             if mode == 'overlap':
                 # Both WADO requests must reach storage before either read can finish.
                 self.server.readers.wait(timeout=5)
+            if mode == 'held':
+                self.server.started.set()
+                assert self.server.release.wait(timeout=5)
+                self.close_connection = True
+                return
             self.send_response(200 if mode == 'ignored' else 206)
             if mode == 'wrong-offset':
                 start += 1
@@ -102,6 +113,8 @@ def exercise(binary, root):
         store.clients = []
         store.mode = 'valid'
         store.readers = threading.Barrier(2)
+        store.started = threading.Event()
+        store.release = threading.Event()
         threading.Thread(target=store.serve_forever, daemon=True).start()
         with socket.socket() as reservation:
             reservation.bind(('127.0.0.1', 0))
@@ -110,7 +123,7 @@ def exercise(binary, root):
                    AWS_REGION='de-fra-1', NO_PROXY='127.0.0.1', no_proxy='127.0.0.1')
         base = f'http://127.0.0.1:{store.server_port}/bucket/trial'
         server = subprocess.Popen([binary, 'serve', str(repo), '--port', str(port),
-                                   '--s3-base', base, '--workers', '2'], env=env)
+                                   '--s3-base', base, '--workers', '1'], env=env)
         try:
             for attempt in range(100):
                 try:
@@ -140,6 +153,40 @@ def exercise(binary, root):
                     assert status == 200
                     assert bytes(range(number, number + 12)) in body
                     assert bytes(range(number + 12, number + 24)) in body
+            # Cancel while the object store is still waiting. The client reset
+            # must release the cache pin and reservation before the GET ends.
+            store.mode = 'held'
+            try:
+                with socket.create_connection(('127.0.0.1', port)) as client:
+                    linger = struct.pack('hh' if os.name == 'nt' else 'ii', 1, 0)
+                    client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger)
+                    client.sendall((f'GET {path}/frames/1 HTTP/1.1\r\n'
+                                    f'Host: localhost\r\nAccept: {accept}\r\n\r\n').encode())
+                    assert store.started.wait(timeout=3)
+                    assert json.loads(request(port, '/health')[2])['responseBytesReserved'] > 0
+                limit = time.monotonic() + 3
+                while json.loads(request(port, '/health')[2])['responseBytesReserved']:
+                    assert time.monotonic() < limit, 'S3 read survived client reset'
+                    time.sleep(.02)
+            finally:
+                store.release.set()
+            # Keep a 12 MiB multipart response backpressured. The sole worker
+            # must still serve a small frame, and close must release the budget.
+            store.mode = 'valid'
+            with socket.socket() as stalled:
+                stalled.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+                stalled.settimeout(10)
+                stalled.connect(('127.0.0.1', port))
+                stalled.sendall((f'GET {large_path}/frames/1,2,1,2 HTTP/1.1\r\n'
+                                 f'Host: localhost\r\nAccept: {accept}\r\n\r\n').encode())
+                assert stalled.makefile('rb', buffering=0).readline().strip() == b'HTTP/1.1 200 OK'
+                status, _, body = request(port, path + '/frames/1', accept)
+                assert status == 200 and bytes(range(12)) in body
+                assert json.loads(request(port, '/health')[2])['responseBytesReserved'] >= 12 * 1024**2
+            limit = time.monotonic() + 3
+            while json.loads(request(port, '/health')[2])['responseBytesReserved']:
+                assert time.monotonic() < limit, 'stalled response reservation survived disconnect'
+                time.sleep(.02)
             for mode in ('valid', 'stale', 'short', 'oversized', 'wrong-offset', 'wrong-total',
                          'missing', 'duplicate', 'ignored', 'valid'):
                 store.mode = mode

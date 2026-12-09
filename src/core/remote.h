@@ -59,6 +59,22 @@ http_response_t* open_remote_uri_with_extra_headers_and_options(
 	const remote_request_options_t* options);
 tls_connection_t* remote_connection_open(const char* hostname, i32 portno);
 tls_connection_t* remote_connection_open_http(const char* hostname, i32 portno, bool use_tls);
+/* Prepare may resolve DNS and load trust roots on a worker. All subsequent
+ * steps use nonblocking sockets. Resume the same operation on the indicated
+ * readiness, retaining the write buffer across WANT_READ/WANT_WRITE. */
+typedef enum remote_io_status_t {
+	REMOTE_IO_READY,
+	REMOTE_IO_RETRY,
+	REMOTE_IO_READ,
+	REMOTE_IO_WRITE,
+	REMOTE_IO_FAILED
+} remote_io_status_t;
+tls_connection_t* remote_stream_prepare(const char* hostname, const char* port, bool use_tls);
+bool remote_stream_wait(tls_connection_t* connection, remote_io_status_t interest, u32 timeout_ms);
+int remote_stream_fd(const tls_connection_t* connection);
+remote_io_status_t remote_stream_connect(tls_connection_t* connection);
+remote_io_status_t remote_stream_io(tls_connection_t* connection, bool writing,
+		void* buffer, size_t size, size_t* transferred);
 void remote_connection_close_and_free(tls_connection_t* connection);
 http_response_t* remote_connection_request(tls_connection_t* connection, const char* host, const char* path, const char* api_token, const char* cookie_header, bool close_after_request);
 http_response_t* remote_connection_request_with_headers(tls_connection_t* connection, const char* host,
