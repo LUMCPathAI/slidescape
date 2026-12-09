@@ -260,7 +260,7 @@ archive_instance_provider_cache_stats_t archive_instance_provider_get_cache_stat
 	return result;
 }
 
-bool archive_instance_provider_initialize(void) {
+bool archive_instance_provider_initialize(i32 worker_count) {
 	/*
 	 * Archive parsing and native adapters share Slidescape's worker/runtime contract:
 	 * every request runs on a logical thread with a private temporary arena. Keep DICOM
@@ -269,8 +269,8 @@ bool archive_instance_provider_initialize(void) {
 	 */
 	if (!dicom_init()) return false;
 	if (!global_thread_pool.initialized) {
-		init_thread_pool(&global_thread_pool, ARCHIVE_PROVIDER_WORK_QUEUE_CAPACITY,
-		                 true, false, NULL);
+		init_thread_pool_with_worker_count(&global_thread_pool, ARCHIVE_PROVIDER_WORK_QUEUE_CAPACITY,
+		                                   true, false, NULL, worker_count);
 		archive_provider_owns_global_thread_pool = true;
 	}
 	return global_thread_pool.initialized && threadlocal_thread_memory != NULL;

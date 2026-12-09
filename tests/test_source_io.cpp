@@ -696,7 +696,7 @@ TEST_CASE("archive owns MRXS ZIP bytes and serves metadata and frames without mo
 	char error[512] = {};
 	std::string repo_path = std::string(root.path) + "/repo";
 	REQUIRE(archive_repository_initialize(&repository, repo_path.c_str(), error, sizeof(error)) == ARCHIVE_REPOSITORY_OK);
-	REQUIRE(archive_instance_provider_initialize());
+	REQUIRE(archive_instance_provider_initialize(0));
 	archive_ingest_result_t result = {};
 	REQUIRE_MESSAGE(archive_ingest_path(&repository, original.c_str(), false, &result, error, sizeof(error)), error);
 	CHECK(result.instance_count == 1);
@@ -747,7 +747,7 @@ TEST_CASE("archive owns MRXS ZIP bytes and serves metadata and frames without mo
 	REQUIRE(fseek(fp, (long)central, SEEK_SET) == 0); REQUIRE(fputc(bytes[central], fp) != EOF); REQUIRE(fclose(fp) == 0);
 	// Missing derived shells rebuild from the immutable bundle and canonical recipe.
 	REQUIRE(remove(shell_path) == 0);
-	REQUIRE(archive_instance_provider_initialize());
+	REQUIRE(archive_instance_provider_initialize(0));
 	REQUIRE_MESSAGE(archive_instance_provider_get_metadata(&repository, &record, &json, &json_size, error, sizeof(error)), error);
 	free(json);
 	fp = fopen(shell_path, "rb"); CHECK(fp); if (fp) fclose(fp);
@@ -1012,7 +1012,7 @@ TEST_CASE("DICOM ZIP archive publishes series atomically and reads shell ranges 
 	REQUIRE(archive_repository_make_path(&repository, index.instances[0].object_key, owned, sizeof(owned)));
 	std::string hidden = std::string(owned) + ".hidden";
 	REQUIRE(rename(owned, hidden.c_str()) == 0);
-	REQUIRE(archive_instance_provider_initialize());
+	REQUIRE(archive_instance_provider_initialize(0));
 	for (i32 i = 0; i < index.instance_count; ++i) {
 		const auto& record = index.instances[i];
 		CHECK(strcmp(record.object_sha256, index.instances[0].object_sha256) == 0);
@@ -1049,7 +1049,7 @@ TEST_CASE("DICOM ZIP archive publishes series atomically and reads shell ranges 
 		REQUIRE(archive_repository_make_path(&repository, index.instances[i].shell_key, shell_path, sizeof(shell_path)));
 		remove(shell_path); // Two records intentionally share a shell.
 	}
-	REQUIRE(archive_instance_provider_initialize());
+	REQUIRE(archive_instance_provider_initialize(0));
 	for (i32 i = 0; i < index.instance_count; ++i) {
 		char* json = nullptr; size_t size = 0;
 		REQUIRE_MESSAGE(archive_instance_provider_get_metadata(&repository, &index.instances[i], &json, &size, error, sizeof(error)), error);
@@ -1184,7 +1184,7 @@ TEST_CASE("MRXS focus pyramids use mixed radix addressing and retain extended fo
 	image_select_plane(image, 3); CHECK(image->plane_approach_direction == -1);
 	image_select_plane(image, 2); CHECK(image->plane_approach_direction == 1);
 	image_select_plane(image, 0); CHECK(image->zstack_plane == 2);
-	REQUIRE(archive_instance_provider_initialize());
+	REQUIRE(archive_instance_provider_initialize(0));
 	for (int p = 0; p < 4; ++p) {
 		image_select_plane(image, (p+1)%4);
 		u8 pixels[16] = {};
@@ -1215,7 +1215,7 @@ TEST_CASE("MRXS shared coverage ignores extra physical-plane tiles and caps warn
 	CHECK(image->level_images[0].tiles[1].is_empty);
 	u8* decoded = mrxs_decode_tile_to_bgra(&image->mrxs, 2, 0, 1);
 	REQUIRE(decoded); CHECK(decoded[0] == 32); free(decoded);
-	REQUIRE(archive_instance_provider_initialize());
+	REQUIRE(archive_instance_provider_initialize(0));
 	u8 pixels[16] = {};
 	REQUIRE(image_read_region(image, 2, 0, 2, 0, 2, 2, pixels, PIXEL_FORMAT_U8_BGRA));
 	CHECK(pixels[0] == 255); // Deliberately skip data outside plane-zero coverage.
@@ -1252,7 +1252,7 @@ struct mrxs_test_pool {
 };
 
 TEST_CASE("MRXS indexing is one high priority job and region reads wait for it") {
-	REQUIRE(archive_instance_provider_initialize());
+	REQUIRE(archive_instance_provider_initialize(0));
 	for (bool focus : {false, true}) {
 		mrxs_test_pool worker;
 		source_test_file temp(focus ? tiny_mrxs_focus_zip() : tiny_mrxs_zip());

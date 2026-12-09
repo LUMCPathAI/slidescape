@@ -27,7 +27,10 @@ slidescape_archive serve /srv/slidescape-s3-trial --port 8044 \
   --s3-base https://sos-de-fra-1.exo.io/slides-bucket/archive-trial
 ```
 
-The previous `--s3-zip-base` spelling remains accepted for existing units.
+Add `--workers 4` to the serve command to run four concurrent request workers
+with either storage backend. Automatic sizing starts one worker on a two-vCPU
+node. Extra workers let one request progress while another waits for an object
+read.
 The archive uses the project’s Mbed TLS HTTP client, operating-system trust roots
 and PSA HMAC-SHA256 to sign requests. It reuses idle connections across objects
 and retries a GET once when a reused connection has closed. Reads require HTTP
@@ -127,3 +130,30 @@ process and the block control used the same updated archive executable.
 
 All 192 fixed-workload frame hashes matched in each pass. The viewer reported
 zero failed requests or fallbacks in the final statistics from all four runs.
+
+## S3 request workers on two vCPUs, 9 December 2026
+
+Three temporary services used the same Ubuntu Release binary, S3-backed ZIP
+and masked local objects. Each workload ran with 1, 2, 4, 4, 2 and 1 workers.
+The table gives the range of the two runs for each setting. The Mac viewer
+replayed the native-resolution pan described above through an SSH tunnel.
+
+| Metric | 1 worker | 2 workers | 4 workers |
+| --- | ---: | ---: | ---: |
+| Mean tile request to first draw during pan (ms) | 181–283 | 108.7–108.8 | 89.4–90.7 |
+| Newly drawn tiles/s during pan | 71.4–89.5 | 92.0–92.2 | 92.6–93.0 |
+| Visible tiles ready during pan | 66.6–90.3% | 93.9–94.2% | 94.8–94.9% |
+| Time to settle after pan (s) | 0.40–1.18 | 0.22–0.27 | 0.16–0.18 |
+| Median dispatch queue time over the full replay (ms) | 84.6–199.5 | 5.3–9.4 | 0.017 |
+| Fixed workload, 1 connection (frames/s) | 125–126 | 121–134 | 120–130 |
+| Fixed workload, 8 connections (frames/s) | 387–389 | 571–610 | 651–679 |
+| Fixed workload, 8 connections, median four-frame request (ms) | 76.8–79.3 | 46.2–51.4 | 36.8–44.9 |
+
+Each fixed pass fetched the same 48 four-frame responses after warming each
+persistent connection. Throughput counts all 192 frames over wall time. Ordered
+frame hashes matched across worker settings within each benchmark invocation.
+All six viewer runs finished with zero failed requests and zero fallbacks.
+Service CPU time was 0.31–0.34 seconds per full replay across all settings.
+Four workers gave the lowest interactive latency on this fixture. The benefit
+came primarily from overlapping independent requests. A serial client saw
+similar throughput across all settings.

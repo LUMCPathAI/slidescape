@@ -154,6 +154,8 @@ task_group_t task_group_create_child(task_group_t* parent);
 void dummy_work_queue_callback(int logical_thread_index, void* userdata);
 void test_multithreading_work_queue();
 void init_thread_pool(thread_pool_t* pool, i32 work_queue_max_entry_count, bool need_high_priority_queue, bool need_init_async_io_events, thread_pool_thread_init_callback_t thread_init_callback);
+/* Zero selects automatic sizing. An explicit count excludes the calling thread. */
+void init_thread_pool_with_worker_count(thread_pool_t* pool, i32 work_queue_max_entry_count, bool need_high_priority_queue, bool need_init_async_io_events, thread_pool_thread_init_callback_t thread_init_callback, i32 worker_count);
 work_queue_t* thread_pool_get_queue(thread_pool_t* pool);
 work_queue_t* thread_pool_get_high_priority_queue(thread_pool_t* pool);
 i32 thread_pool_get_task_count(thread_pool_t* pool);

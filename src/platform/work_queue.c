@@ -556,6 +556,11 @@ static void* worker_thread(void* parameter) {
 static platform_mutex_t work_pool_global_mutex = PLATFORM_MUTEX_INITIALIZER;
 
 void init_thread_pool(thread_pool_t* pool, i32 work_queue_max_entry_count, bool need_high_priority_queue, bool need_init_async_io_events, thread_pool_thread_init_callback_t thread_init_callback) {
+	init_thread_pool_with_worker_count(pool, work_queue_max_entry_count, need_high_priority_queue,
+	                                   need_init_async_io_events, thread_init_callback, 0);
+}
+
+void init_thread_pool_with_worker_count(thread_pool_t* pool, i32 work_queue_max_entry_count, bool need_high_priority_queue, bool need_init_async_io_events, thread_pool_thread_init_callback_t thread_init_callback, i32 worker_count) {
 	// Lock-unlock to ensure that all parallel calls to work_pool_init() wait for the actual initialization to complete.
 	platform_mutex_lock(&work_pool_global_mutex);
 
@@ -580,15 +585,16 @@ void init_thread_pool(thread_pool_t* pool, i32 work_queue_max_entry_count, bool 
 			*pool->high_priority_queue = work_queue_create_with_existing_semaphore(pool->queue->semaphore, work_queue_max_entry_count);
 			pool->high_priority_queue->owner_pool = pool;
 		}
-		pool->total_worker_thread_count = global_system_info.suggested_total_thread_count;
+		ASSERT(worker_count >= 0 && worker_count < MAX_THREAD_COUNT);
+		pool->total_worker_thread_count = worker_count > 0 ? worker_count + 1 : global_system_info.suggested_total_thread_count;
 		pool->active_worker_thread_count = pool->total_worker_thread_count - 1;
 		pool->need_init_async_io_events = need_init_async_io_events;
 		pool->thread_init_callback = thread_init_callback;
 		pool->active = 1;
-		pool->thread_handles = calloc(global_system_info.suggested_total_thread_count, sizeof(*pool->thread_handles));
+		pool->thread_handles = calloc(pool->total_worker_thread_count, sizeof(*pool->thread_handles));
 
 		// NOTE: the main thread is considered thread 0.
-		for (i32 i = 1; i < global_system_info.suggested_total_thread_count; ++i) {
+		for (i32 i = 1; i < pool->total_worker_thread_count; ++i) {
 			// NOTE: we pass thread info to the worker thread via the heap; the worker thread will free it after use
 			work_pool_thread_create_info_t* thread_info = malloc(sizeof(work_pool_thread_create_info_t));
 			*thread_info = (work_pool_thread_create_info_t) {.pool = pool, .logical_thread_index = i};

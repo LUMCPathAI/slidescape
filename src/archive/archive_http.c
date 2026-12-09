@@ -799,11 +799,11 @@ static void archive_handle_client_task(i32 logical_thread_index, void* userdata)
 }
 
 int archive_http_serve(const archive_repository_t* repository, u16 port,
-		size_t max_requests) {
+		size_t max_requests, i32 worker_count) {
 	if (!repository || !repository->root[0] || !archive_socket_startup()) return 1;
 	const char* profile = getenv("SLIDESCAPE_ARCHIVE_PROFILE");
 	archive_profile_requests = profile && strcmp(profile, "1") == 0;
-	if (!archive_instance_provider_initialize()) {
+	if (!archive_instance_provider_initialize(worker_count)) {
 		fprintf(stderr, "Could not initialize archive instance providers\n");
 		archive_socket_shutdown();
 		return 1;

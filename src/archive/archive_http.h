@@ -15,6 +15,6 @@
 #include "common.h"
 
 int archive_http_serve(const archive_repository_t* repository, u16 port,
-		size_t max_requests);
+		size_t max_requests, i32 worker_count);
 
 #endif

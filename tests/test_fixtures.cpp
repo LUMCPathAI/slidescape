@@ -248,7 +248,7 @@ static const char* test_dicom_image_flavor(
 }
 
 static void check_archive_part10_provider(dicom_instance_t* instance, u32 one_based_frame) {
-	REQUIRE(archive_instance_provider_initialize());
+	REQUIRE(archive_instance_provider_initialize(0));
 	char temp_path[ARCHIVE_PATH_CAPACITY] = {};
 	bool created_temp_directory = slidescape_test_make_temp_directory(
 		temp_path, sizeof(temp_path), "slidescape-provider-test");
@@ -646,7 +646,7 @@ static void check_archive_part10_provider(dicom_instance_t* instance, u32 one_ba
 	free(metadata_json);
 
 	archive_instance_provider_shutdown();
-	REQUIRE(archive_instance_provider_initialize());
+	REQUIRE(archive_instance_provider_initialize(0));
 	FILE* corrupt_shell = fopen(shell_path, "wb");
 	REQUIRE(corrupt_shell != NULL);
 	REQUIRE(fputc(0, corrupt_shell) != EOF);
@@ -1160,7 +1160,7 @@ TEST_CASE("P480 MRXS adapter builds a sparse virtual DICOM pyramid") {
 	}
 	const char* fingerprint =
 		"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
-	REQUIRE(archive_instance_provider_initialize());
+	REQUIRE(archive_instance_provider_initialize(0));
 	archive_mrxs_adapter_t adapter = {};
 	char error[512] = {};
 	REQUIRE(archive_mrxs_adapter_open(

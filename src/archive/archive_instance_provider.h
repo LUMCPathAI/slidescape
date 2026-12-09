@@ -57,7 +57,7 @@ typedef struct archive_instance_provider_cache_stats_t {
 
 /* Main-thread lifecycle. Initialization also starts Slidescape's shared worker/TLS
  * runtime so every provider call made by the HTTP pool has a temporary arena. */
-bool archive_instance_provider_initialize(void);
+bool archive_instance_provider_initialize(i32 worker_count);
 void archive_instance_provider_shutdown(void);
 archive_instance_provider_cache_stats_t archive_instance_provider_get_cache_stats(void);
 bool archive_instance_provider_get_metadata(const archive_repository_t* repository,

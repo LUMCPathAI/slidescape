@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise signed object reads through WADO using a loopback S3 range responder."""
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hashlib
 import hmac
@@ -76,6 +77,9 @@ def exercise(binary, root):
             assert 0 <= start <= end < len(payload) and end - start + 1 < len(payload)
             body = payload[start:end + 1]
             mode = self.server.mode
+            if mode == 'overlap':
+                # Both WADO requests must reach storage before either read can finish.
+                self.server.readers.wait(timeout=5)
             self.send_response(200 if mode == 'ignored' else 206)
             if mode == 'wrong-offset':
                 start += 1
@@ -97,6 +101,7 @@ def exercise(binary, root):
     with ThreadingHTTPServer(('127.0.0.1', 0), Store) as store:
         store.clients = []
         store.mode = 'valid'
+        store.readers = threading.Barrier(2)
         threading.Thread(target=store.serve_forever, daemon=True).start()
         with socket.socket() as reservation:
             reservation.bind(('127.0.0.1', 0))
@@ -105,7 +110,7 @@ def exercise(binary, root):
                    AWS_REGION='de-fra-1', NO_PROXY='127.0.0.1', no_proxy='127.0.0.1')
         base = f'http://127.0.0.1:{store.server_port}/bucket/trial'
         server = subprocess.Popen([binary, 'serve', str(repo), '--port', str(port),
-                                   '--s3-base', base], env=env)
+                                   '--s3-base', base, '--workers', '2'], env=env)
         try:
             for attempt in range(100):
                 try:
@@ -127,6 +132,14 @@ def exercise(binary, root):
             for loose_path in loose_paths:
                 assert request(port, loose_path + '/frames/1,2', accept)[0] == 200
             assert len(store.clients) == 2 and len(set(store.clients)) == 1
+            store.mode = 'overlap'
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                reads = [pool.submit(request, port, p + '/frames/1,2', accept) for p in loose_paths]
+                for number, read in enumerate(reads, start=2):
+                    status, _, body = read.result()
+                    assert status == 200
+                    assert bytes(range(number, number + 12)) in body
+                    assert bytes(range(number + 12, number + 24)) in body
             for mode in ('valid', 'stale', 'short', 'oversized', 'wrong-offset', 'wrong-total',
                          'missing', 'duplicate', 'ignored', 'valid'):
                 store.mode = mode

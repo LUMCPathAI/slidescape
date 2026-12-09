@@ -16,6 +16,7 @@
 
 #include "common.h"
 #include "timerutils.h"
+#include "platform.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -29,7 +30,7 @@ static void archive_print_usage(const char* executable) {
 		"  %s check REPOSITORY\n"
 		"  %s ingest REPOSITORY [--source PATH] [--reference | --zip-directory]\n"
 		"  %s list REPOSITORY [--base-url URL]\n"
-		"  %s serve REPOSITORY [--s3-base URL] [--port PORT] [--max-requests COUNT]\n"
+		"  %s serve REPOSITORY [--s3-base URL] [--port PORT] [--workers COUNT] [--max-requests COUNT]\n"
 		"    --zip-directory captures exactly the supplied directory tree as an owned ZIP.\n",
 		executable, executable, executable, executable, executable);
 }
@@ -165,6 +166,7 @@ int main(int argc, char** argv) {
 	if (strcmp(argv[1], "serve") == 0) {
 		u16 port = 8043;
 		size_t max_requests = 0;
+		i32 worker_count = 0;
 		for (i32 i = 3; i < argc; i += 2) {
 			if (i + 1 >= argc) {
 				archive_print_usage(argv[0]);
@@ -181,6 +183,10 @@ int main(int argc, char** argv) {
 				}
 				repository.s3_reads = true;
 			}
+			else if (strcmp(argv[i], "--workers") == 0 &&
+			         archive_parse_unsigned(argv[i + 1], MAX_THREAD_COUNT - 1, &value) && value > 0) {
+				worker_count = (i32)value;
+			}
 			else if (strcmp(argv[i], "--max-requests") == 0 &&
 			           archive_parse_unsigned(argv[i + 1], 1000000, &value)) {
 				max_requests = (size_t)value;
@@ -189,7 +195,7 @@ int main(int argc, char** argv) {
 				return 2;
 			}
 		}
-		int status = archive_http_serve(&repository, port, max_requests);
+		int status = archive_http_serve(&repository, port, max_requests, worker_count);
 		archive_s3_shutdown();
 		return status;
 	}
