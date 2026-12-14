@@ -11,6 +11,7 @@
 #include "dicomweb.h"
 
 #include "dicom_uid.h"
+#include "remote_url.h"
 #include "jpeg_decoder.h"
 #include "jpeg2000_decoder.h"
 #include "json.h"
@@ -815,8 +816,39 @@ bool dicomweb_build_study_query_path(char* dest, size_t dest_size,
 	       append_query_parameter(dest, dest_size, "00081030", description_pattern);
 }
 
+/* External links name exactly one series. Validate the entire destination
+   before handing it to the viewer's regular HTTPS open path. */
+static bool dicomweb_catalog_link_to_https(char* dest, size_t dest_size, const char* link) {
+	static const char scheme[] = SLIDESCAPE_LINK_SCHEME "//";
+	static const char studies[] = "/dicom-web/studies/";
+	if (!dest || !dest_size || !link || strncmp(link, scheme, sizeof(scheme) - 1) != 0) {
+		return false;
+	}
+	const char* authority = link + sizeof(scheme) - 1;
+	const char* path = strchr(authority, '/');
+	if (!path || strncmp(path, studies, sizeof(studies) - 1) != 0 ||
+	    strspn(authority, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-:") != (size_t)(path - authority)) {
+		return false;
+	}
+	const char* study = path + sizeof(studies) - 1;
+	const char* marker = strstr(study, "/series/");
+	if (!marker || !dicomweb_is_valid_uid(study, (size_t)(marker - study))) {
+		return false;
+	}
+	const char* series = marker + strlen("/series/");
+	if (!dicomweb_is_valid_uid(series, strlen(series))) {
+		return false;
+	}
+	int length = snprintf(dest, dest_size, "https://%s", authority);
+	remote_url_t parsed;
+	return length > 0 && (size_t)length < dest_size && remote_url_parse(&parsed, dest);
+}
+
 bool dicomweb_resolve_series_url(char* dest, size_t dest_size, const char* url) {
 	if (!dest || !dest_size || !url) return false;
+	if (strncmp(url, SLIDESCAPE_LINK_SCHEME, sizeof(SLIDESCAPE_LINK_SCHEME) - 1) == 0) {
+		return dicomweb_catalog_link_to_https(dest, dest_size, url);
+	}
 	static const char idc_viewer_prefix[] =
 		"https://viewer.imaging.datacommons.cancer.gov/slim/studies/";
 	if (strncmp(url, idc_viewer_prefix, sizeof(idc_viewer_prefix) - 1) != 0) {

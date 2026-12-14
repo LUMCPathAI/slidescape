@@ -321,6 +321,25 @@ static bool parse_archive_url(const char* url, dicomweb_remote_image_t* remote,
 	return true;
 }
 
+/* Use the actual request destination, including the archive root. One host
+   may serve several archives. Viewer links can also resolve to another host. */
+bool dicomweb_archive_key(char* dest, size_t size, const char* url) {
+	char resolved[2048];
+	dicomweb_remote_image_t remote = {0};
+	if (!dicomweb_resolve_series_url(resolved, sizeof(resolved), url) ||
+	    !parse_archive_url(resolved, &remote, NULL)) {
+		return false;
+	}
+	for (char* p = remote.hostname; *p; ++p) {
+		if (*p >= 'A' && *p <= 'Z') {
+			*p += 'a' - 'A';
+		}
+	}
+	i32 length = snprintf(dest, size, "%s://%s:%d%s", remote.use_tls ? "https" : "http",
+	                      remote.hostname, remote.port, remote.root);
+	return length > 0 && (size_t)length < size;
+}
+
 static bool parse_series_url(const char* url, dicomweb_remote_image_t* remote) {
 	char resolved_url[2048];
 	if (!dicomweb_resolve_series_url(resolved_url, sizeof(resolved_url), url)) return false;

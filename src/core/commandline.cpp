@@ -37,7 +37,12 @@ app_command_t app_parse_commandline(int argc, const char** argv) {
 	const char** args = argv + 1;
 	for (i32 arg_index = 0; arg_index < argc; ++arg_index) {
 		const char* arg = args[arg_index];
-		if (strcmp(arg, "--version") == 0) {
+		if (strcmp(arg, "--") == 0) {
+			for (++arg_index; arg_index < argc; ++arg_index) {
+				arrput(app_command.inputs, args[arg_index]);
+			}
+			break;
+		} else if (strcmp(arg, "--version") == 0) {
 			app_command.headless = true;
 			app_command.command = COMMAND_PRINT_VERSION;
 			app_command.exit_immediately = true;

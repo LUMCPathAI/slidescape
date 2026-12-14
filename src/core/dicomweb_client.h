@@ -76,6 +76,7 @@ void dicomweb_async_result_destroy(dicomweb_async_result_t* result);
 bool dicomweb_async_commit_open(app_state_t* app_state,
                                 dicomweb_async_result_t* result);
 
+bool dicomweb_archive_key(char* dest, size_t size, const char* url);
 bool dicomweb_open_series(app_state_t* app_state, const char* series_url,
                           const char* username, const char* password);
 bool dicomweb_open_related_series(app_state_t* app_state, const image_t* current_image,

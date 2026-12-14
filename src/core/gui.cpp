@@ -57,12 +57,64 @@ typedef enum dicomweb_browser_load_state_t {
 	DICOMWEB_BROWSER_ERROR,
 } dicomweb_browser_load_state_t;
 
+typedef struct dicomweb_login_t {
+	char archive[1024];
+	char username[256];
+	char password[256];
+} dicomweb_login_t;
+
+// Main thread only. Keep successful Basic logins for this viewer process.
+static dicomweb_login_t* dicomweb_logins;
+
+static int dicomweb_login_index(const char* archive) {
+	for (int i = 0; i < arrlen(dicomweb_logins); ++i) {
+		if (strcmp(archive, dicomweb_logins[i].archive) == 0) {
+			return i;
+		}
+	}
+	return -1;
+}
+
+static dicomweb_login_t dicomweb_login_for(const char* url, const char* username, const char* password) {
+	dicomweb_login_t login = {};
+	if (!dicomweb_archive_key(login.archive, sizeof(login.archive), url)) {
+		return login;
+	}
+	if ((username && username[0]) || (password && password[0])) {
+		copy_cstring(login.username, username ? username : "", sizeof(login.username));
+		copy_cstring(login.password, password ? password : "", sizeof(login.password));
+	} else {
+		int i = dicomweb_login_index(login.archive);
+		if (i >= 0) {
+			login = dicomweb_logins[i];
+		}
+	}
+	return login;
+}
+
+static void dicomweb_update_login(const dicomweb_login_t* login, const dicomweb_async_result_t* result) {
+	if (!login->archive[0] || (!login->username[0] && !login->password[0]) || result->cancelled) {
+		return;
+	}
+	int i = dicomweb_login_index(login->archive);
+	if (result->succeeded) {
+		if (i >= 0) {
+			dicomweb_logins[i] = *login;
+		} else {
+			arrput(dicomweb_logins, *login);
+		}
+	} else if (result->http_status == 401 && i >= 0 &&
+	           strcmp(login->username, dicomweb_logins[i].username) == 0 &&
+	           strcmp(login->password, dicomweb_logins[i].password) == 0) {
+		arrdel(dicomweb_logins, i);
+	}
+}
+
 typedef struct dicomweb_browser_state_t {
 	dicomweb_async_context_t async;
 	bool initialized;
 	char archive_url[1024];
-	char username[256];
-	char password[256];
+	dicomweb_login_t login;
 	char filter[256];
 	dicomweb_study_search_t study_search;
 	char status[512];
@@ -86,6 +138,7 @@ typedef struct dicomweb_direct_open_state_t {
 	bool initialized;
 	bool pending;
 	i32 pending_generation;
+	dicomweb_login_t login;
 	char series_url[1024];
 } dicomweb_direct_open_state_t;
 
@@ -110,8 +163,10 @@ static char open_uri_ssi_pending_status[512];
 static bool open_uri_show_api_token_modal;
 static bool open_uri_show_dicomweb_credentials_modal;
 static bool open_uri_show_ssi_credentials_modal;
-static bool open_uri_dicomweb_retry_direct;
-static dicomweb_async_query_kind_t open_uri_dicomweb_retry_browser_kind;
+// A challenge stays bound to the exact request that received it.
+static dicomweb_login_t dicomweb_challenge;
+static bool dicomweb_challenge_direct;
+static i32 dicomweb_challenge_generation;
 static char open_uri_slide_score_retry_uri[1024];
 
 static void open_uri_set_ssi_retry_config(const ssi_uri_config_t* config);
@@ -168,11 +223,11 @@ static void dicomweb_browser_start_query(dicomweb_async_query_kind_t kind) {
 	i32 generation = kind == DICOMWEB_ASYNC_QUERY_STUDIES
 	                 ? dicomweb_async_query_studies(
 		                 &dicomweb_browser.async, dicomweb_browser.archive_url,
-		                 dicomweb_browser.username, dicomweb_browser.password,
+		                 dicomweb_browser.login.username, dicomweb_browser.login.password,
 		                 &dicomweb_browser.study_search)
 	                 : dicomweb_async_query(
 		                 &dicomweb_browser.async, kind, dicomweb_browser.archive_url,
-		                 dicomweb_browser.username, dicomweb_browser.password,
+		                 dicomweb_browser.login.username, dicomweb_browser.login.password,
 		                 study_uid, series_uid);
 	if (!generation) {
 		dicomweb_browser.load_state = DICOMWEB_BROWSER_ERROR;
@@ -191,10 +246,7 @@ static void dicomweb_browser_connect(const char* archive_url,
                                      const char* username, const char* password) {
 	copy_cstring(dicomweb_browser.archive_url, archive_url,
 	             sizeof(dicomweb_browser.archive_url));
-	copy_cstring(dicomweb_browser.username, username ? username : "",
-	             sizeof(dicomweb_browser.username));
-	copy_cstring(dicomweb_browser.password, password ? password : "",
-	             sizeof(dicomweb_browser.password));
+	dicomweb_browser.login = dicomweb_login_for(archive_url, username, password);
 	memset(&dicomweb_browser.study_search, 0, sizeof(dicomweb_browser.study_search));
 	free(dicomweb_browser.studies);
 	dicomweb_browser.studies = NULL;
@@ -205,8 +257,14 @@ static void dicomweb_browser_connect(const char* archive_url,
 	dicomweb_browser_start_query(DICOMWEB_ASYNC_QUERY_STUDIES);
 }
 
-static bool dicomweb_direct_open_series_url(const char* series_url,
-                                            const char* username, const char* password) {
+bool gui_open_dicomweb_series(const char* series_url, const char* username, const char* password) {
+	show_open_uri_window = true;
+	open_uri_connect_requested = true;
+	if (strlen(series_url) >= sizeof(remote_uri)) {
+		copy_cstring(open_uri_status, "DICOMweb series URL is too long.", sizeof(open_uri_status));
+		return false;
+	}
+	copy_cstring(remote_uri, series_url, sizeof(remote_uri));
 	if (dicomweb_direct_open.pending) {
 		dicomweb_async_cancel(&dicomweb_direct_open.async);
 		dicomweb_direct_open.pending = false;
@@ -221,9 +279,9 @@ static bool dicomweb_direct_open_series_url(const char* series_url,
 		console_print_error("DICOMweb: %s\n", open_uri_status);
 		return false;
 	}
+	dicomweb_login_t login = dicomweb_login_for(series_url, username, password);
 	i32 generation = dicomweb_async_open_series_url(
-		&dicomweb_direct_open.async, series_url,
-		username ? username : "", password ? password : "");
+		&dicomweb_direct_open.async, series_url, login.username, login.password);
 	if (!generation) {
 		copy_cstring(open_uri_status,
 		             "Expected a DICOMweb URL ending in /studies/{uid}/series/{uid}.",
@@ -231,6 +289,7 @@ static bool dicomweb_direct_open_series_url(const char* series_url,
 		console_print_error("DICOMweb: %s\n", open_uri_status);
 		return false;
 	}
+	dicomweb_direct_open.login = login;
 	dicomweb_direct_open.pending = true;
 	dicomweb_direct_open.pending_generation = generation;
 	copy_cstring(dicomweb_direct_open.series_url, series_url,
@@ -240,8 +299,17 @@ static bool dicomweb_direct_open_series_url(const char* series_url,
 	return true;
 }
 
-static bool dicomweb_status_requires_credentials(i32 http_status) {
-	return http_status == 401 || http_status == 403;
+static void dicomweb_prompt_for_login(const dicomweb_login_t* login, i32 generation, bool direct) {
+	// Do not retarget a dialog while the user is typing into it. A competing
+	// request still reports its failure and can be retried from its window.
+	if (!login->archive[0] || dicomweb_challenge.archive[0]) {
+		return;
+	}
+	dicomweb_challenge = *login;
+	memset(dicomweb_challenge.password, 0, sizeof(dicomweb_challenge.password));
+	dicomweb_challenge_direct = direct;
+	dicomweb_challenge_generation = generation;
+	open_uri_show_dicomweb_credentials_modal = true;
 }
 
 static void dicomweb_direct_open_poll(app_state_t* app_state) {
@@ -254,16 +322,15 @@ static void dicomweb_direct_open_poll(app_state_t* app_state) {
 			continue;
 		}
 		dicomweb_direct_open.pending = false;
+		dicomweb_update_login(&dicomweb_direct_open.login, result);
 		if (result->cancelled) {
 			copy_cstring(open_uri_status, result->message, sizeof(open_uri_status));
 			console_print("DICOMweb: %s\n", result->message);
 		} else if (!result->succeeded) {
 			copy_cstring(open_uri_status, result->message, sizeof(open_uri_status));
 			console_print_error("DICOMweb: %s\n", result->message);
-			if (dicomweb_status_requires_credentials(result->http_status)) {
-				open_uri_dicomweb_retry_direct = true;
-				open_uri_dicomweb_retry_browser_kind = DICOMWEB_ASYNC_QUERY_NONE;
-				open_uri_show_dicomweb_credentials_modal = true;
+			if (result->http_status == 401 || result->http_status == 403) {
+				dicomweb_prompt_for_login(&dicomweb_direct_open.login, result->generation, true);
 			}
 		} else if (dicomweb_async_commit_open(app_state, result)) {
 			show_open_uri_window = false;
@@ -287,6 +354,7 @@ static void dicomweb_browser_poll(app_state_t* app_state) {
 			dicomweb_async_result_destroy(result);
 			continue;
 		}
+		dicomweb_update_login(&dicomweb_browser.login, result);
 		copy_cstring(dicomweb_browser.status, result->message,
 		             sizeof(dicomweb_browser.status));
 		if (result->cancelled) {
@@ -295,11 +363,9 @@ static void dicomweb_browser_poll(app_state_t* app_state) {
 		} else if (!result->succeeded) {
 			dicomweb_browser.load_state = DICOMWEB_BROWSER_ERROR;
 			console_print_error("DICOMweb: %s\n", result->message);
-			if (dicomweb_status_requires_credentials(result->http_status)) {
+			if (result->http_status == 401 || result->http_status == 403) {
 				copy_cstring(open_uri_status, result->message, sizeof(open_uri_status));
-				open_uri_dicomweb_retry_direct = false;
-				open_uri_dicomweb_retry_browser_kind = result->kind;
-				open_uri_show_dicomweb_credentials_modal = true;
+				dicomweb_prompt_for_login(&dicomweb_browser.login, result->generation, false);
 			}
 		} else {
 			dicomweb_browser.load_state = DICOMWEB_BROWSER_READY;
@@ -2196,11 +2262,12 @@ static void open_uri_connect(app_state_t* app_state) {
 	open_uri_connect_requested = true;
 	bool is_dicomweb_series_url = strstr(remote_uri, "/studies/") &&
 	                              strstr(remote_uri, "/series/");
+	bool external_link = strncmp(remote_uri, SLIDESCAPE_LINK_SCHEME, sizeof(SLIDESCAPE_LINK_SCHEME) - 1) == 0;
 	if (ssi_uri_is_supported(remote_uri)) {
 		open_uri_try_ssi(app_state, remote_uri);
-	} else if (is_dicomweb_series_url) {
-		dicomweb_direct_open_series_url(remote_uri, open_uri_dicomweb_username,
-		                                open_uri_dicomweb_password);
+	} else if (external_link || is_dicomweb_series_url) {
+		gui_open_dicomweb_series(remote_uri, external_link ? NULL : open_uri_dicomweb_username,
+		                        external_link ? NULL : open_uri_dicomweb_password);
 	} else if (slide_score_uri_is_supported(remote_uri)) {
 		open_uri_try_slide_score(app_state, remote_uri);
 	} else {
@@ -2253,34 +2320,32 @@ static void gui_draw_open_uri_credential_modals(app_state_t* app_state) {
 	}
 	if (ImGui::BeginPopupModal("DICOMweb credentials", NULL,
 	                           ImGuiWindowFlags_AlwaysAutoResize)) {
-		ImGui::TextWrapped("The DICOMweb server requested authentication.");
+		ImGui::TextWrapped("Sign in to %s", dicomweb_challenge.archive);
 		ImGui::SetNextItemWidth(360.0f);
-		ImGui::InputTextWithHint("##dicomweb_username_modal", "Username",
-		                         open_uri_dicomweb_username,
-		                         sizeof(open_uri_dicomweb_username));
+		ImGui::InputTextWithHint("##dicomweb_username_modal", "Username", dicomweb_challenge.username,
+		                         sizeof(dicomweb_challenge.username));
 		ImGui::SetNextItemWidth(360.0f);
-		ImGui::InputTextWithHint("##dicomweb_password_modal", "Password",
-		                         open_uri_dicomweb_password,
-		                         sizeof(open_uri_dicomweb_password),
-		                         ImGuiInputTextFlags_Password);
-		if (open_uri_status[0]) ImGui::TextWrapped("%s", open_uri_status);
-		bool retry = ImGui::Button("Retry", ImVec2(120, 0));
+		bool enter = ImGui::InputTextWithHint("##dicomweb_password_modal", "Password", dicomweb_challenge.password,
+		                                     sizeof(dicomweb_challenge.password),
+		                                     ImGuiInputTextFlags_Password | ImGuiInputTextFlags_EnterReturnsTrue);
+		bool submit = ImGui::Button("Sign in", ImVec2(120, 0)) || enter;
 		ImGui::SameLine();
-		if (ImGui::Button("Cancel", ImVec2(120, 0))) {
-			ImGui::CloseCurrentPopup();
+		bool cancel = ImGui::Button("Cancel", ImVec2(120, 0));
+		i32 generation = dicomweb_challenge_direct ? dicomweb_direct_open.pending_generation : dicomweb_browser.pending_generation;
+		if (generation != dicomweb_challenge_generation) {
+			cancel = true;
 		}
-		if (retry) {
-			if (open_uri_dicomweb_retry_direct) {
-				dicomweb_direct_open_series_url(
-					dicomweb_direct_open.series_url,
-					open_uri_dicomweb_username, open_uri_dicomweb_password);
-			} else if (open_uri_dicomweb_retry_browser_kind != DICOMWEB_ASYNC_QUERY_NONE) {
-				copy_cstring(dicomweb_browser.username, open_uri_dicomweb_username,
-				             sizeof(dicomweb_browser.username));
-				copy_cstring(dicomweb_browser.password, open_uri_dicomweb_password,
-				             sizeof(dicomweb_browser.password));
-				dicomweb_browser_start_query(open_uri_dicomweb_retry_browser_kind);
+		if (submit && !cancel) {
+			if (dicomweb_challenge_direct) {
+				gui_open_dicomweb_series(dicomweb_direct_open.series_url, dicomweb_challenge.username,
+				                        dicomweb_challenge.password);
+			} else {
+				dicomweb_browser.login = dicomweb_challenge;
+				dicomweb_browser_start_query(dicomweb_browser.pending_kind);
 			}
+		}
+		if (submit || cancel) {
+			memset(&dicomweb_challenge, 0, sizeof(dicomweb_challenge));
 			ImGui::CloseCurrentPopup();
 		}
 		ImGui::EndPopup();

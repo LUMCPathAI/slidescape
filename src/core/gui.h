@@ -74,6 +74,7 @@ void gui_draw(app_state_t* app_state, input_t* input, i32 client_width, i32 clie
 void gui_do_modal_popups();
 void draw_profiler_window(app_state_t* app_state);
 void gui_add_modal_message_popup(const char* title, const char* message, ...);
+bool gui_open_dicomweb_series(const char* url, const char* username, const char* password);
 void gui_prompt_for_ssi_credentials(const char* uri, const char* status);
 void gui_add_modal_progress_bar_popup(const char* title, float* progress, bool allow_cancel);
 void draw_export_region_dialog(app_state_t* app_state);

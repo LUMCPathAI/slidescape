@@ -263,6 +263,29 @@ TEST_CASE("DICOMweb resolves IDC Slim viewer series URLs") {
 	CHECK(strcmp(resolved, "https://archive.example/dicomWeb/studies/1/series/2") == 0);
 }
 
+TEST_CASE("Catalog links open one HTTPS series") {
+	char url[1024];
+	const char* link = "slidescape://archive.example:8443/dicom-web/studies/1.2/series/3.4";
+	REQUIRE(dicomweb_resolve_series_url(url, sizeof(url), link));
+	CHECK(strcmp(url, "https://archive.example:8443/dicom-web/studies/1.2/series/3.4") == 0);
+	CHECK_FALSE(dicomweb_resolve_series_url(url, 16, link));
+	const char* invalid[] = {
+		"slidescape://user:pass@host/dicom-web/studies/1/series/2",
+		"slidescape://host:99999/dicom-web/studies/1/series/2",
+		"slidescape://host/dicom-web/studies/1/series/2?token=x",
+		"slidescape://host/dicom-web/studies/1/series/2#fragment",
+		"slidescape://host/dicom-web/studies/1/series/2/instances",
+		"slidescape://host/dicom-web/studies/1..2/series/3",
+		"slidescape://host/dicom-web/studies/1/series/02",
+		"slidescape://host/../dicom-web/studies/1/series/2",
+		"slidescape://host%2fother/dicom-web/studies/1/series/2",
+		"slidescape:///dicom-web/studies/1/series/2",
+	};
+	for (const char* value : invalid) {
+		CHECK_FALSE(dicomweb_resolve_series_url(url, sizeof(url), value));
+	}
+}
+
 TEST_CASE("DICOMweb validates UID syntax") {
 	CHECK(dicomweb_is_valid_uid("1.2.840.10008.1", strlen("1.2.840.10008.1")));
 	CHECK(dicomweb_is_valid_uid("2.25.211094631316408413440371843585977094852",

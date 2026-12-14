@@ -472,57 +472,51 @@ void win32_set_file_type_associations() {
 			}
 		}
 
-		// Register slidescore:// links as a URL protocol handler
-		{
-			HKEY hkey = win32_registry_create_empty_key("Software\\Classes\\slidescore");
-			if (hkey) {
-				static const BYTE value[] = "URL:Slide Score Protocol";
-				static const BYTE url_protocol[] = "";
-				if (!win32_registry_set_value_if_changed(hkey, NULL, REG_SZ, (const char*)value,
-													 COUNT(value), &associations_changed)) {
-					RegCloseKey(hkey);
-					return;
-				}
-				if (!win32_registry_set_value_if_changed(hkey, "URL Protocol", REG_SZ,
-													 (const char*)url_protocol, COUNT(url_protocol), &associations_changed)) {
-					RegCloseKey(hkey);
-					return;
-				}
-				RegCloseKey(hkey);
-			} else {
+		// Register slidescore:// and slidescape:// links as URL protocol handlers
+		// NOTE: wreat shell-supplied URI text strictly as positional input.
+		char uri_command[sizeof(g_exe_name) + 16];
+		snprintf(uri_command, sizeof(uri_command), "\"%s\" -- \"%%1\"", g_exe_name);
+		const char* schemes[] = {"slidescore", "slidescape"};
+		for (size_t i = 0; i < COUNT(schemes); ++i) {
+			bool catalog = strcmp(schemes[i], "slidescape") == 0;
+			const char* description = catalog ? "URL:Slidescape archive link" : "URL:Slide Score Protocol";
+			char key_path[128];
+			snprintf(key_path, sizeof(key_path), "Software\\Classes\\%s", schemes[i]);
+			HKEY key = win32_registry_create_empty_key(key_path);
+			if (!key) {
+				return;
+			}
+			bool ok = win32_registry_set_value_if_changed(key, NULL, REG_SZ, description,
+				(DWORD)strlen(description) + 1, &associations_changed) &&
+				win32_registry_set_value_if_changed(key, "URL Protocol", REG_SZ, "", 1, &associations_changed);
+			RegCloseKey(key);
+			if (!ok) {
+				return;
+			}
+			snprintf(key_path, sizeof(key_path), "Software\\Classes\\%s\\DefaultIcon", schemes[i]);
+			key = win32_registry_create_empty_key(key_path);
+			if (!key) {
+				return;
+			}
+			char icon[512];
+			snprintf(icon, sizeof(icon), "\"%s\",0", g_exe_name);
+			ok = win32_registry_set_value_if_changed(key, NULL, REG_SZ, icon, (DWORD)strlen(icon) + 1, &associations_changed);
+			RegCloseKey(key);
+			if (!ok) {
+				return;
+			}
+			snprintf(key_path, sizeof(key_path), "Software\\Classes\\%s\\shell\\open\\command", schemes[i]);
+			key = win32_registry_create_empty_key(key_path);
+			if (!key) {
+				return;
+			}
+			ok = win32_registry_set_value_if_changed(key, NULL, REG_SZ, uri_command,
+				(DWORD)strlen(uri_command) + 1, &associations_changed);
+			RegCloseKey(key);
+			if (!ok) {
 				return;
 			}
 		}
-		{
-			HKEY hkey = win32_registry_create_empty_key("Software\\Classes\\slidescore\\DefaultIcon");
-			if (hkey) {
-				char icon_command[512];
-				snprintf(icon_command, sizeof(icon_command) - 1, "\"%s\",0", g_exe_name);
-				icon_command[sizeof(icon_command) - 1] = '\0';
-				if (!win32_registry_set_value_if_changed(hkey, NULL, REG_SZ, icon_command,
-													 (DWORD)strlen(icon_command) + 1, &associations_changed)) {
-					RegCloseKey(hkey);
-					return;
-				}
-				RegCloseKey(hkey);
-			} else {
-				return;
-			}
-		}
-		{
-			HKEY hkey = win32_registry_create_empty_key("Software\\Classes\\slidescore\\shell\\open\\command");
-			if (hkey) {
-				if (!win32_registry_set_value_if_changed(hkey, NULL, REG_SZ, (char*)open_command,
-													 (DWORD)open_command_length, &associations_changed)) {
-					RegCloseKey(hkey);
-					return;
-				}
-				RegCloseKey(hkey);
-			} else {
-				return;
-			}
-		}
-
 
 		// Create the ProgID
 		{

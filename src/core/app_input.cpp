@@ -134,23 +134,30 @@ static bool load_input(app_state_t* app_state, const char* input, u32 filetype_h
 		}
 		return false;
 	}
-	if (filetype_hint == 0 && (strncmp(input, "https://", 8) == 0 ||
-	                           strncmp(input, "http://", 7) == 0) &&
-	    strstr(input, "/studies/") && strstr(input, "/series/")) {
-		/* The replay file supplies the destination. Keep ambient credentials
-		   and interactive provider flows on user-initiated opens. */
-		if (replay) {
-			return dicomweb_open_series(app_state, input, NULL, NULL);
+	bool external_link = strncmp(input, SLIDESCAPE_LINK_SCHEME, sizeof(SLIDESCAPE_LINK_SCHEME) - 1) == 0;
+	bool http_url = strncmp(input, "https://", 8) == 0 || strncmp(input, "http://", 7) == 0;
+	if (filetype_hint == 0 && (external_link || (http_url && strstr(input, "/studies/") && strstr(input, "/series/")))) {
+		const char* username = NULL;
+		const char* password = NULL;
+		// Only explicit HTTP(S) opens may inherit command-line/environment credentials.
+		//TODO: credentials should be server-specific
+		if (!external_link && !replay) {
+			username = app_state->command.dicomweb_username;
+			password = app_state->command.dicomweb_password;
+			if (!username) {
+				username = getenv("SLIDESCAPE_DICOMWEB_USERNAME");
+			}
+			if (!password) {
+				password = getenv("SLIDESCAPE_DICOMWEB_PASSWORD");
+			}
 		}
-		const char* username = app_state->command.dicomweb_username;
-		const char* password = app_state->command.dicomweb_password;
-		if (!username) username = getenv("SLIDESCAPE_DICOMWEB_USERNAME");
-		if (!password) password = getenv("SLIDESCAPE_DICOMWEB_PASSWORD");
-		return dicomweb_open_series(app_state, input, username, password);
+		// Overlay inputs need the base image fully loaded before they attach.
+		if (replay || app_state->headless || arrlen(app_state->command.overlay_inputs)) {
+			return dicomweb_open_series(app_state, input, username, password);
+		}
+		return gui_open_dicomweb_series(input, username, password);
 	}
-	if (!replay && filetype_hint == 0 && (strncmp(input, "https://", 8) == 0 ||
-	                           strncmp(input, "http://", 7) == 0) &&
-	    strstr(input, "/dicom-web")) {
+	if (!replay && filetype_hint == 0 && http_url && strstr(input, "/dicom-web")) {
 		copy_cstring(remote_uri, input, sizeof(remote_uri));
 		show_open_uri_window = true;
 		return true;

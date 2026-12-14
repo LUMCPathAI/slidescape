@@ -61,14 +61,56 @@ Compared with the baseline service on port 8043, 11 QIDO/metadata responses and
 opened all three pyramid instances through the tunnel and submitted its first
 tile upload. This verifies stored ZIP range retrieval on SOS. Upload was manual.
 
-To re-establish the tunnel after it closes:
+For an operator comparison over SSH, forward the loopback endpoint with
 
 ```sh
 ssh -N -L 127.0.0.1:18044:127.0.0.1:8044 slidescape-archive
 ```
 
-The trial unit can be started after a reboot with
-`sudo systemctl start slidescape-archive-s3-trial.service`.
+## Opening the HTTPS trial
+
+In Slidescape, use **File → Open URI** and enter
+`https://archive.ectopiclabs.com/dicom-web` to browse the trial. A pasted
+HTTPS series URL opens the slide directly. Supply your assigned viewer
+username and password when prompted.
+
+Caddy accepts authenticated GET requests under `/dicom-web` and forwards
+them to the archive on loopback port 8044. It obtains and renews the public
+certificate using the TLS-ALPN challenge on TCP 443. Caddy and the four-worker
+S3 trial start at boot. The release deployed on 9 December 2026 is `431b6b3`.
+
+### Web catalog and desktop links
+
+Open [the trial catalog](https://archive.ectopiclabs.com/) with the same viewer
+login. Select a case, then a slide. Bookmark or share the HTTPS slide page.
+**Open in Slidescape** hands its series to the installed viewer. With the
+trial's HTTP Basic authentication, enter your archive login once in the
+viewer as well. Subsequent links reuse that login until you quit Slidescape. **Copy DICOMweb URL** copies the HTTPS series
+URL for **File → Open URI**, including in viewers built before catalog links.
+
+The catalog reads paginated QIDO results from the same origin. A case is a
+DICOM study and a slide is a series. Its detail page lists the indexed image
+types, matrix sizes and frame counts. It only requests index data while
+browsing. No S3 credentials or storage paths reach the browser.
+
+The desktop link format is
+`slidescape://HOST[:PORT]/dicom-web/studies/STUDY_UID/series/SERIES_UID`.
+Slidescape resolves the link to an HTTPS series URL. Browsing in the viewer,
+pasting a series URL and opening a catalog link share the same DICOMweb
+sign-in dialog. The viewer remembers successful credentials in process memory
+for that scheme, host, port and archive root. The first link to a new archive
+starts anonymously and a challenge displays its destination before sign-in.
+On macOS open the rebuilt app bundle once. On Windows run the rebuilt viewer
+from its installed location. On Linux run the generated
+`./install_desktop_file.sh` from the directory containing the built viewer.
+
+The catalog needs three static files from `resources/archive_catalog/`:
+`index.html`, `catalog.css` and `catalog.js`. For the trial, install these
+in a release directory and point `/srv/slidescape-catalog/current` at it.
+Install `catalog.caddy` as `/etc/caddy/slidescape-catalog.caddy` and import it
+in the site's routes alongside the existing DICOMweb handle. It uses the same
+authentication snippet and serves only the catalog entry point and its two
+assets. Validate the complete Caddyfile before reloading Caddy.
 
 ## Initial libcurl trial benchmark, 8 December 2026
 

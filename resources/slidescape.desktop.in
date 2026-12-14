@@ -7,4 +7,4 @@ Icon=${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/resources/icon/icon.svg
 Exec="${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/slidescape" %U
 Comment=Whole-slide image viewer
 Categories=Graphics;
-MimeType=image/tiff;image/isyntax;x-scheme-handler/slidescore;
+MimeType=image/tiff;image/isyntax;x-scheme-handler/slidescore;x-scheme-handler/slidescape;

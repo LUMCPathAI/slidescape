@@ -68,10 +68,11 @@
 	<array>
 		<dict>
 			<key>CFBundleURLName</key>
-			<string>Slide Score Links</string>
+			<string>Slidescape and Slide Score Links</string>
 			<key>CFBundleURLSchemes</key>
 			<array>
 				<string>slidescore</string>
+				<string>slidescape</string>
 			</array>
 		</dict>
 	</array>
