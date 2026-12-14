@@ -214,7 +214,7 @@ file_info_t viewer_get_file_info(const char* filename) {
 		memcpy(file.filename_prefix, filename, prefix_len);
 	}
 
-	struct stat st;
+	platform_stat_t st;
 	if (platform_stat(filename, &st) == 0) {
 		file.is_valid = true;
 		file.is_directory = S_ISDIR(st.st_mode);

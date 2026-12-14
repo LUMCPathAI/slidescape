@@ -29,7 +29,7 @@
 #include "common.h"
 #include "platform.h"
 
-int platform_stat(const char* filename, struct stat* st) {
+int platform_stat(const char* filename, platform_stat_t* st) {
 	return stat(filename, st);
 }
 

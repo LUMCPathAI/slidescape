@@ -165,7 +165,7 @@ bool archive_mrxs_adapter_open(archive_mrxs_adapter_t* adapter,
 	if (!adapter || !mrxs_path ||
 	    strlen(mrxs_path) >= sizeof(((file_info_t*)0)->full_filename))
 		return false;
-	struct stat source_info = {0};
+	platform_stat_t source_info = {0};
 	if (platform_stat(mrxs_path, &source_info) != 0 ||
 	    !S_ISREG(source_info.st_mode)) {
 		archive_mrxs_set_error(error, error_capacity,
@@ -178,7 +178,7 @@ bool archive_mrxs_adapter_open(archive_mrxs_adapter_t* adapter,
 	char* extension = strrchr(directory_path, '.');
 	if (!extension || strcasecmp(extension, ".mrxs") != 0) return false;
 	*extension = '\0';
-	struct stat directory_info = {0};
+	platform_stat_t directory_info = {0};
 	file_info_t directory = {0};
 	snprintf(directory.full_filename, sizeof(directory.full_filename),
 	         "%s", directory_path);

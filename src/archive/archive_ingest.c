@@ -404,7 +404,7 @@ bool archive_ingest_part10_path(const archive_repository_t* repository,
 		return false;
 	}
 	archive_ingest_paths_t paths = {0};
-	struct stat source_info = {0};
+	platform_stat_t source_info = {0};
 	bool discovered = platform_stat(source_root, &source_info) == 0;
 	if (discovered && S_ISDIR(source_info.st_mode)) {
 		discovered = archive_ingest_discover_directory(

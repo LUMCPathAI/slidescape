@@ -914,7 +914,7 @@ archive_provider_open_mrxs_sources(
 				valid = false;
 			} else {
 				char path[ARCHIVE_PATH_CAPACITY];
-				struct stat info = {0};
+				platform_stat_t info = {0};
 				u32 file_index = object_index - ARCHIVE_MRXS_MEMBER_FIRST_DATA;
 				if (snprintf(path, sizeof(path), "%s%s%s",
 				             directory, PATH_SEP, relative) >=
@@ -1203,7 +1203,7 @@ static archive_provider_cache_entry_t* archive_provider_instance_cache_acquire_l
 			 repository, record, source_path));
 	if (success && is_part10 &&
 	    record->external_path[0]) {
-		struct stat info = {0};
+		platform_stat_t info = {0};
 		success = platform_stat(source_path, &info) == 0 &&
 		          S_ISREG(info.st_mode) &&
 		          (u64)info.st_size == record->object_byte_size;

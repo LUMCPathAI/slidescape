@@ -122,6 +122,14 @@ typedef pthread_once_t platform_once_t;
 #endif
 typedef void platform_once_callback_t(void);
 
+// MSVC's default struct stat has a 32-bit file size even on 64-bit Windows.
+#if WINDOWS
+typedef struct _stat64 platform_stat_t;
+#else
+typedef struct stat platform_stat_t;
+#endif
+STATIC_ASSERT(sizeof(((platform_stat_t*)0)->st_size) == 8);
+
 
 typedef struct directory_listing_t directory_listing_t;
 
@@ -155,8 +163,7 @@ i64 mem_write(void* src, mem_t* mem, size_t bytes_to_write);
 i64 mem_read(void* dest, mem_t* mem, size_t bytes_to_read);
 void mem_seek(mem_t* mem, i32 offset);
 u64 file_read_at_offset(void* dest, file_stream_t fp, u64 offset, u64 num_bytes);
-
-int platform_stat(const char* filename, struct stat* st);
+int platform_stat(const char* filename, platform_stat_t* st);
 file_stream_t file_stream_open_for_reading(const char* filename);
 file_stream_t file_stream_open_for_writing(const char* filename);
 i64 file_stream_read(void* dest, size_t bytes_to_read, file_stream_t file_stream);

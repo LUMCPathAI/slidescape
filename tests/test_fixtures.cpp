@@ -112,7 +112,7 @@ static void join_test_path(char* dest, size_t dest_size, const char* lhs, const 
 }
 
 static bool test_fixture_file_exists(const char* path) {
-	struct stat st;
+	platform_stat_t st;
 	return platform_stat(path, &st) == 0;
 }
 
@@ -1107,8 +1107,8 @@ TEST_CASE("aggregate DICOM shell keeps each instance payload bound to its source
 	}
 	REQUIRE(first != nullptr);
 	REQUIRE(second != nullptr);
-	struct stat first_info = {};
-	struct stat second_info = {};
+	platform_stat_t first_info = {};
+	platform_stat_t second_info = {};
 	REQUIRE(platform_stat(first->filename, &first_info) == 0);
 	REQUIRE(platform_stat(second->filename, &second_info) == 0);
 	archive_shell_build_part10_input_t instances[2] = {
@@ -1320,7 +1320,7 @@ TEST_CASE("P480 MRXS adapter builds a sparse virtual DICOM pyramid") {
 			        sizeof(dat_path));
 			strcat(dat_path, PATH_SEP);
 			strcat(dat_path, dat_name);
-			struct stat info = {};
+			platform_stat_t info = {};
 			REQUIRE(platform_stat(dat_path, &info) == 0);
 			byte_size = (u64)info.st_size;
 		}
@@ -1667,7 +1667,7 @@ TEST_CASE("real sparse DICOM fixture round-trips its explicit frame map") {
 		             sizeof(*map.entries)) == 0);
 	}
 
-	struct stat source_info = {};
+	platform_stat_t source_info = {};
 	REQUIRE(platform_stat(fixture->path, &source_info) == 0);
 	archive_shell_build_part10_input_t shell_input = {};
 	shell_input.instance = instance;
@@ -1727,7 +1727,7 @@ TEST_CASE("decode a representative DICOM WSI frame") {
 			u64 smallest_size = UINT64_MAX;
 			for (i32 i = 0; i < arrlen(image->dicom.instances); ++i) {
 				dicom_instance_t* candidate = image->dicom.instances + i;
-				struct stat info = {};
+				platform_stat_t info = {};
 				bool complete =
 					candidate->general_study.StudyInstanceUID.value[0] &&
 					candidate->general_series.SeriesInstanceUID.value[0] &&
